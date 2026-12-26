@@ -10,8 +10,8 @@ android {
         applicationId "com.abhishek.sheetplanner"
         minSdk 23
         targetSdk 34
-        versionCode 4
-        versionName "4.0-fast-canvas"
+        versionCode 6
+        versionName "6.0-ultra"
         externalNativeBuild {
             cmake {
                 cppFlags "-O3 -std=c++17"

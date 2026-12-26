@@ -1,7 +1,4 @@
 #include <jni.h>
-#include <string>
-#include <algorithm>
-#include <cctype>
 
 extern "C" JNIEXPORT jfloat JNICALL
 Java_com_abhishek_sheetplanner_NativeEngine_clampZoom(
@@ -19,23 +16,39 @@ Java_com_abhishek_sheetplanner_NativeEngine_clampIndex(
     return val;
 }
 
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_abhishek_sheetplanner_NativeEngine_containsIgnoreCase(
-        JNIEnv* env, jobject, jstring haystack, jstring needle) {
-    if (!haystack || !needle) return JNI_FALSE;
-    const char* hC = env->GetStringUTFChars(haystack, nullptr);
-    const char* nC = env->GetStringUTFChars(needle, nullptr);
-    std::string h(hC ? hC : "");
-    std::string n(nC ? nC : "");
-    env->ReleaseStringUTFChars(haystack, hC);
-    env->ReleaseStringUTFChars(needle, nC);
-    if (n.empty()) return JNI_FALSE;
+extern "C" JNIEXPORT jint JNICALL
+Java_com_abhishek_sheetplanner_NativeEngine_findRowForY(
+        JNIEnv* env, jobject, jfloatArray prefixSums, jint rowCount, jfloat y) {
+    if (!prefixSums || rowCount <= 0) return 0;
+    jsize len = env->GetArrayLength(prefixSums);
+    if (len < rowCount + 1) return 0;
 
-    auto toLow = [](std::string& s) {
-        std::transform(s.begin(), s.end(), s.begin(),
-                       [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    };
-    toLow(h);
-    toLow(n);
-    return (h.find(n) != std::string::npos) ? JNI_TRUE : JNI_FALSE;
+    jfloat* arr = env->GetFloatArrayElements(prefixSums, nullptr);
+    if (!arr) return 0;
+
+    jint result = 0;
+    if (y <= arr[0]) {
+        result = 0;
+    } else if (y >= arr[rowCount]) {
+        result = rowCount - 1;
+    } else {
+        jint lo = 0;
+        jint hi = rowCount - 1;
+        while (lo <= hi) {
+            jint mid = lo + ((hi - lo) >> 1);
+            if (arr[mid] <= y && y < arr[mid + 1]) {
+                result = mid;
+                break;
+            } else if (y < arr[mid]) {
+                hi = mid - 1;
+            } else {
+                lo = mid + 1;
+            }
+        }
+        if (result < 0) result = 0;
+        if (result >= rowCount) result = rowCount - 1;
+    }
+
+    env->ReleaseFloatArrayElements(prefixSums, arr, JNI_ABORT);
+    return result;
 }

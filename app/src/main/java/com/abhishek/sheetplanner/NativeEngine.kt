@@ -18,11 +18,22 @@ object NativeEngine {
     fun clampIndexSafe(value: Int, minVal: Int, maxVal: Int): Int =
         if (loaded) clampIndex(value, minVal, maxVal) else value.coerceIn(minVal, maxVal)
 
-    fun containsIgnoreCaseSafe(haystack: String, needle: String): Boolean =
-        if (loaded) containsIgnoreCase(haystack, needle)
-        else needle.isNotEmpty() && haystack.contains(needle, ignoreCase = true)
+    fun findRowForYSafe(prefixSums: FloatArray, rowCount: Int, y: Float): Int {
+        if (rowCount <= 0 || prefixSums.size < rowCount + 1) return 0
+        if (loaded) return findRowForY(prefixSums, rowCount, y)
+        if (y <= prefixSums[0]) return 0
+        if (y >= prefixSums[rowCount]) return rowCount - 1
+        var lo = 0
+        var hi = rowCount - 1
+        while (lo <= hi) {
+            val mid = (lo + hi) ushr 1
+            if (prefixSums[mid] <= y && y < prefixSums[mid + 1]) return mid
+            if (y < prefixSums[mid]) hi = mid - 1 else lo = mid + 1
+        }
+        return (rowCount - 1).coerceAtLeast(0)
+    }
 
     private external fun clampZoom(zoom: Float): Float
     private external fun clampIndex(value: Int, minVal: Int, maxVal: Int): Int
-    private external fun containsIgnoreCase(haystack: String, needle: String): Boolean
+    private external fun findRowForY(prefixSums: FloatArray, rowCount: Int, y: Float): Int
 }
