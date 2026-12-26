@@ -1,0 +1,246 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>Sheet Planner</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: sans-serif; }
+  body { display: flex; flex-direction: column; height: 100vh; background: #fff; color: #111; overflow: hidden; }
+
+  /* Minimal Top Bar */
+  .topbar {
+    display: flex; align-items: center; gap: 6px; padding: 6px 8px;
+    background: #f5f5f5; border-bottom: 1px solid #ccc; flex-shrink: 0;
+  }
+  .topbar input[type="text"] {
+    flex: 1; padding: 6px 8px; border: 1px solid #bbb; border-radius: 4px;
+    font-size: 13px; background: #fff; outline: none;
+  }
+  .btn {
+    padding: 6px 9px; border: 1px solid #999; background: #fff; border-radius: 4px;
+    font-size: 12px; font-weight: bold; color: #222; cursor: pointer;
+  }
+  .btn-today { background: #e8e0ff; border-color: #7c5dfa; color: #3b1fa8; }
+  .font-btn.active { background: #222; color: #fff; border-color: #222; }
+
+  /* Scrollable Sheet */
+  .grid-wrap {
+    flex: 1; overflow: auto; -webkit-overflow-scrolling: touch; position: relative;
+  }
+  table { border-collapse: collapse; table-layout: fixed; }
+  th, td {
+    border: 1px solid #d0d0d0; padding: 0; vertical-align: top;
+    min-width: 110px; width: 110px;
+  }
+  /* Sticky Header */
+  thead th {
+    position: sticky; top: 0; z-index: 2;
+    background: #c8f7dc; color: #111; padding: 8px 4px;
+    font-size: 12px; text-align: center; font-weight: bold;
+    border-bottom: 2px solid #9ad3b0;
+  }
+  thead th.is-today { background: #b8e1ff; border-bottom: 2px solid #2b82c9; }
+  /* Sticky Time Column */
+  th.time-col, td.time-col {
+    position: sticky; left: 0; z-index: 3;
+    min-width: 72px; width: 72px;
+    background: #f9e6ff; text-align: center;
+  }
+  thead th.time-col { z-index: 4; background: #f3d1ff; }
+
+  .cell-input {
+    width: 100%; height: 48px; border: none; background: transparent;
+    padding: 4px; resize: none; outline: none; color: #111;
+    font-size: var(--cell-font, 14px); line-height: 1.25;
+  }
+  .cell-input.match { outline: 2px solid #ff9800; outline-offset: -2px; }
+
+  /* Bottom Bar: 0.5cm x 0.5cm Color Boxes + Add Row */
+  .bottombar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 8px 10px; background: #f5f5f5; border-top: 1px solid #ccc; flex-shrink: 0;
+  }
+  .color-group { display: flex; align-items: center; gap: 10px; }
+  .color-box {
+    width: 0.5cm; height: 0.5cm; border: 1.5px solid #555; border-radius: 3px; cursor: pointer;
+  }
+  .color-box.active { outline: 2px solid #111; outline-offset: 2px; }
+  .c-white { background: #ffffff; }
+  .c-green { background: #d4edda; }
+  .c-red { background: #f8d7da; }
+  .add-row-btn {
+    padding: 6px 14px; background: #1e9e68; color: #fff; border: none;
+    border-radius: 4px; font-size: 13px; font-weight: bold; cursor: pointer;
+  }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <button class="btn btn-today" onclick="scrollToToday()">Today</button>
+  <input type="text" id="searchBox" placeholder="Search task..." oninput="doSearch(this.value)">
+  <button class="btn font-btn" id="f12" onclick="setFont(12)">S</button>
+  <button class="btn font-btn active" id="f14" onclick="setFont(14)">M</button>
+  <button class="btn font-btn" id="f16" onclick="setFont(16)">L</button>
+</div>
+
+<div class="grid-wrap" id="gridWrap">
+  <table id="plannerTable">
+    <thead id="tHead"></thead>
+    <tbody id="tBody"></tbody>
+  </table>
+</div>
+
+<div class="bottombar">
+  <div class="color-group">
+    <span style="font-size:12px;color:#444;">Color:</span>
+    <div class="color-box c-green" id="cb-green" title="Done" onclick="applyColor('#d4edda')"></div>
+    <div class="color-box c-red" id="cb-red" title="Not Done" onclick="applyColor('#f8d7da')"></div>
+    <div class="color-box c-white" id="cb-white" title="Clear" onclick="applyColor('#ffffff')"></div>
+  </div>
+  <button class="add-row-btn" onclick="addRow()">+ Row</button>
+</div>
+
+<script>
+  const DAYS_BEFORE = 30;
+  const DAYS_AFTER = 60;
+  let state = JSON.parse(localStorage.getItem('sheetPlannerV1') || '{"rows":14,"cells":{},"colors":{},"font":14}');
+  let activeKey = null;
+
+  const today = new Date();
+  today.setHours(0,0,0,0);
+
+  function fmtDate(d) {
+    const days = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+    const mons = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+    return { key: d.toISOString().slice(0,10), top: days[d.getDay()], bot: d.getDate() + ' ' + mons[d.getMonth()] };
+  }
+
+  let dates = [];
+  for (let i = -DAYS_BEFORE; i <= DAYS_AFTER; i++) {
+    let d = new Date(today);
+    d.setDate(today.getDate() + i);
+    dates.push({ ...fmtDate(d), isToday: i === 0 });
+  }
+
+  function save() {
+    localStorage.setItem('sheetPlannerV1', JSON.stringify(state));
+  }
+
+  function buildHeader() {
+    const tr = document.createElement('tr');
+    const thTime = document.createElement('th');
+    thTime.className = 'time-col';
+    thTime.textContent = 'Time';
+    tr.appendChild(thTime);
+
+    dates.forEach(dt => {
+      const th = document.createElement('th');
+      th.id = 'col-' + dt.key;
+      if (dt.isToday) th.classList.add('is-today');
+      th.innerHTML = dt.top + '<br>' + dt.bot;
+      tr.appendChild(th);
+    });
+    document.getElementById('tHead').appendChild(tr);
+  }
+
+  function createRowEl(r) {
+    const tr = document.createElement('tr');
+    const tdTime = document.createElement('td');
+    tdTime.className = 'time-col';
+    const tKey = `t_${r}`;
+    const tInp = document.createElement('textarea');
+    tInp.className = 'cell-input';
+    tInp.style.textAlign = 'center';
+    tInp.placeholder = 'Time...';
+    tInp.value = state.cells[tKey] || '';
+    tInp.oninput = () => { state.cells[tKey] = tInp.value; save(); };
+    tInp.onfocus = () => { activeKey = tKey; };
+    tdTime.style.backgroundColor = state.colors[tKey] || '#f9e6ff';
+    tdTime.appendChild(tInp);
+    tr.appendChild(tdTime);
+
+    dates.forEach(dt => {
+      const td = document.createElement('td');
+      const key = `${dt.key}_${r}`;
+      td.id = 'td-' + key;
+      td.style.backgroundColor = state.colors[key] || '#ffffff';
+
+      const inp = document.createElement('textarea');
+      inp.className = 'cell-input';
+      inp.value = state.cells[key] || '';
+      inp.dataset.key = key;
+      inp.onfocus = () => { activeKey = key; };
+      inp.oninput = () => { state.cells[key] = inp.value; save(); };
+      td.appendChild(inp);
+      tr.appendChild(td);
+    });
+    return tr;
+  }
+
+  function buildBody() {
+    const tbody = document.getElementById('tBody');
+    tbody.innerHTML = '';
+    for (let r = 0; r < state.rows; r++) {
+      tbody.appendChild(createRowEl(r));
+    }
+  }
+
+  function addRow() {
+    const r = state.rows;
+    state.rows++;
+    document.getElementById('tBody').appendChild(createRowEl(r));
+    save();
+    const wrap = document.getElementById('gridWrap');
+    wrap.scrollTop = wrap.scrollHeight;
+  }
+
+  function applyColor(hex) {
+    if (!activeKey) return;
+    state.colors[activeKey] = hex;
+    const td = document.getElementById('td-' + activeKey);
+    if (td) td.style.backgroundColor = hex;
+    save();
+  }
+
+  function setFont(sz) {
+    state.font = sz;
+    document.documentElement.style.setProperty('--cell-font', sz + 'px');
+    ['f12','f14','f16'].forEach(id => document.getElementById(id).classList.remove('active'));
+    document.getElementById('f' + sz).classList.add('active');
+    save();
+  }
+
+  function doSearch(q) {
+    const term = q.trim().toLowerCase();
+    let firstMatch = null;
+    document.querySelectorAll('.cell-input').forEach(el => {
+      if (term && el.value.toLowerCase().includes(term)) {
+        el.classList.add('match');
+        if (!firstMatch) firstMatch = el;
+      } else {
+        el.classList.remove('match');
+      }
+    });
+    if (firstMatch) {
+      firstMatch.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+    }
+  }
+
+  function scrollToToday() {
+    const todayKey = fmtDate(today).key;
+    const th = document.getElementById('col-' + todayKey);
+    if (th) {
+      const wrap = document.getElementById('gridWrap');
+      wrap.scrollLeft = Math.max(0, th.offsetLeft - 72);
+    }
+  }
+
+  buildHeader();
+  buildBody();
+  setFont(state.font || 14);
+  setTimeout(scrollToToday, 50);
+</script>
+</body>
+</html>
