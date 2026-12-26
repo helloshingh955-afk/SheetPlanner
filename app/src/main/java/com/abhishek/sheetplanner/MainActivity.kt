@@ -130,7 +130,7 @@ class MainActivity : Activity() {
             minWidth = 0; minimumWidth = 0; minHeight = dp(34f); minimumHeight = dp(34f)
             setPadding(0, 0, 0, 0)
             setOnClickListener {
-                store.zoomScale = NativeEngine.clampZoomSafe(store.zoomScale + delta)
+                gridView.zoomByDelta(delta)
                 gridView.refreshStyle()
             }
         }
