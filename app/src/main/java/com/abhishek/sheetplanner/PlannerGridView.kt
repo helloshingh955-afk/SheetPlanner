@@ -259,7 +259,7 @@ class PlannerGridView(
             return true
         }
 
-        override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
+        override fun onScroll(e1: MotionEvent?, e2: MotionEvent?, dx: Float, dy: Float): Boolean {
             val maxX = max(0f, totalColsWidth() - (width - timeColWidth()))
             val maxY = max(0f, totalRowsHeight() - (height - headerHeight()))
             scrollXPos = (scrollXPos + dx).coerceIn(0f, maxX)

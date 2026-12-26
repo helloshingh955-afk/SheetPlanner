@@ -62,10 +62,10 @@ class PlannerStore(private val context: Context) {
             put("bold", activeBold)
             put("ink", activeInk)
             put("box", activeBoxColor)
-            put("text", JSONObject(cellText.filterValues { it.isNotEmpty() } as Map<*, *>))
-            put("bg", JSONObject(cellBg as Map<*, *>))
-            put("inkMap", JSONObject(cellInk as Map<*, *>))
-            put("boldMap", JSONObject(cellBold.filterValues { it } as Map<*, *>))
+            put("text", JSONObject().apply { cellText.forEach { (k, v) -> if (v.isNotEmpty()) put(k, v) } })
+            put("bg", JSONObject().apply { cellBg.forEach { (k, v) -> put(k, v) } })
+            put("inkMap", JSONObject().apply { cellInk.forEach { (k, v) -> put(k, v) } })
+            put("boldMap", JSONObject().apply { cellBold.forEach { (k, v) -> if (v) put(k, true) } })
         }
         val json = root.toString()
         try {
