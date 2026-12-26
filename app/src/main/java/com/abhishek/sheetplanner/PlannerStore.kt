@@ -5,13 +5,16 @@ import android.graphics.Color
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.ArrayDeque
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
 import java.util.concurrent.Executors
 import kotlin.math.max
 
@@ -30,6 +33,33 @@ data class SearchMatch(
     val key: String
 )
 
+data class TrashEntry(
+    val id: String,
+    val type: String, // "row" or "day"
+    val label: String,
+    val deletedAt: Long,
+    val epochDay: Int,
+    val cells: HashMap<String, CellSnapshot>
+)
+
+data class RangeStats(
+    val green: Int,
+    val red: Int,
+    val yellow: Int,
+    val otherText: Int
+) {
+    val decided: Int get() = green + red + yellow
+    val percent: Int get() = if (decided == 0) 0 else (green * 100) / decided
+}
+
+data class ProgressReport(
+    val today: RangeStats,
+    val last7: RangeStats,
+    val last30: RangeStats,
+    val greenStreak: Int,
+    val perfectStreak: Int
+)
+
 private sealed class UndoOp {
     data class CellChange(val key: String, val oldSnap: CellSnapshot, val newSnap: CellSnapshot) : UndoOp()
     data class BatchChange(
@@ -38,6 +68,8 @@ private sealed class UndoOp {
         val newRowCount: Int
     ) : UndoOp()
     data class RowAdd(val rowIndex: Int) : UndoOp()
+    data class RowInsert(val rowIndex: Int) : UndoOp()
+    data class RowMove(val rowA: Int, val rowB: Int) : UndoOp()
     data class RowDelete(val rowIndex: Int, val removed: List<Pair<String, CellSnapshot>>) : UndoOp()
 }
 
@@ -48,6 +80,8 @@ class PlannerStore(private val context: Context) {
         const val MIN_COL_OFFSET = -36500
         const val MAX_COL_OFFSET = 36500
         const val BACKUP_FILENAME = "SheetPlanner_daily_backup.json"
+        const val SUNDAY_BACKUP_FILENAME = "SheetPlanner_weekly_sunday_backup.json"
+        private const val TRASH_MAX_AGE_MS = 30L * 24L * 60L * 60L * 1000L
 
         val COLOR_GREEN: Int = Color.parseColor("#D4EDDA")
         val COLOR_RED: Int = Color.parseColor("#F8D7DA")
@@ -56,22 +90,26 @@ class PlannerStore(private val context: Context) {
         val COLOR_DEFAULT_INK: Int = Color.parseColor("#111111")
     }
 
-    var todayEpochDay: Int = DateMath.todayEpochDay()
+    var dayCutoffHour: Int = 0
+    var todayEpochDay: Int = DateMath.todayEpochDay(0)
         private set
 
     var rowCount = 14
     var fontSizeSp = 14f
     var zoomScale = 1.0f
+    var colWidthScale = 1.0f
     var activeBold = false
     var activeInk = COLOR_DEFAULT_INK
     var activeBoxColor = COLOR_GREEN
     var stampMode = false
+    var readOnlyLock = false
     var searchQuery = ""
 
     var copiedCell: CellSnapshot? = null
     var copiedDay: HashMap<Int, CellSnapshot>? = null
     var copiedDayLabel: String = ""
     val timeTemplate = HashMap<Int, CellSnapshot>()
+    val trash = ArrayList<TrashEntry>()
 
     val cellText = HashMap<String, String>()
     val cellBg = HashMap<String, Int>()
@@ -82,6 +120,9 @@ class PlannerStore(private val context: Context) {
     private val rowTextKeys = HashMap<Int, HashSet<String>>()
     private val colKeys = HashMap<Int, HashSet<String>>()
     private val colStats = HashMap<Int, IntArray>() // epochDay -> [total, green]
+
+    // Fast epochDay -> dateKey cache
+    private val dateKeyCache = HashMap<Int, String>(256)
 
     // Pre-indexed Unicode search
     val searchMatches = ArrayList<SearchMatch>()
@@ -98,10 +139,25 @@ class PlannerStore(private val context: Context) {
 
     init {
         loadInternalOrDownloads()
+        todayEpochDay = DateMath.todayEpochDay(dayCutoffHour)
+        pruneTrash()
+    }
+
+    fun getDateKeyCached(epochDay: Int): String {
+        val hit = dateKeyCache[epochDay]
+        if (hit != null) return hit
+        if (dateKeyCache.size > 600) dateKeyCache.clear()
+        return DateMath.epochDayToKey(epochDay).also { dateKeyCache[epochDay] = it }
+    }
+
+    fun setDayCutoff(hour: Int) {
+        dayCutoffHour = hour.coerceIn(0, 8)
+        todayEpochDay = DateMath.todayEpochDay(dayCutoffHour)
+        if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
     }
 
     fun refreshTodayIfDateChanged(): Boolean {
-        val nowDay = DateMath.todayEpochDay()
+        val nowDay = DateMath.todayEpochDay(dayCutoffHour)
         if (nowDay != todayEpochDay) {
             todayEpochDay = nowDay
             if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
@@ -112,7 +168,7 @@ class PlannerStore(private val context: Context) {
 
     fun keyFor(colOffset: Int, row: Int): String =
         if (colOffset == TIME_COL) "t_$row"
-        else "${DateMath.epochDayToKey(todayEpochDay + colOffset)}_$row"
+        else "${getDateKeyCached(todayEpochDay + colOffset)}_$row"
 
     fun parseRowFromKey(key: String): Int {
         val sep = key.lastIndexOf('_')
@@ -209,9 +265,7 @@ class PlannerStore(private val context: Context) {
             val ed = parseEpochDayFromKey(k)
             if (ed != Int.MIN_VALUE) colKeys.getOrPut(ed) { HashSet() }.add(k)
         }
-        for (ed in colKeys.keys) {
-            recomputeColStat(ed)
-        }
+        for (ed in colKeys.keys) recomputeColStat(ed)
     }
 
     private fun pushUndoOp(op: UndoOp) {
@@ -229,9 +283,7 @@ class PlannerStore(private val context: Context) {
     }
 
     fun recordTextUndoIfChanged(key: String, oldSnap: CellSnapshot, newSnap: CellSnapshot) {
-        if (oldSnap != newSnap) {
-            pushUndoOp(UndoOp.CellChange(key, oldSnap, newSnap))
-        }
+        if (oldSnap != newSnap) pushUndoOp(UndoOp.CellChange(key, oldSnap, newSnap))
     }
 
     fun setCellSnapshot(key: String, newSnap: CellSnapshot, pushUndo: Boolean = true) {
@@ -248,49 +300,10 @@ class PlannerStore(private val context: Context) {
         return newIdx
     }
 
-    fun deleteRow(rowIndex: Int): Boolean {
-        if (rowCount <= 1 || rowIndex < 0 || rowIndex >= rowCount) return false
-        val allKeys = HashSet<String>()
-        allKeys.addAll(cellText.keys)
-        allKeys.addAll(cellBg.keys)
-        allKeys.addAll(cellInk.keys)
-        allKeys.addAll(cellBold.keys)
-
-        val removed = ArrayList<Pair<String, CellSnapshot>>()
-        val toShift = ArrayList<Triple<String, String, CellSnapshot>>()
-
-        for (k in allKeys) {
-            val sep = k.lastIndexOf('_')
-            if (sep <= 0) continue
-            val prefix = k.substring(0, sep)
-            val r = k.substring(sep + 1).toIntOrNull() ?: continue
-            val snap = getCellSnapshot(k)
-            if (snap.isBlank()) continue
-            if (r == rowIndex) {
-                removed.add(k to snap)
-            } else if (r > rowIndex) {
-                toShift.add(Triple(k, "${prefix}_${r - 1}", snap))
-            }
+    private fun shiftRowsDownFrom(rowIndex: Int, inserted: List<Pair<String, CellSnapshot>> = emptyList()) {
+        val allKeys = HashSet<String>().apply {
+            addAll(cellText.keys); addAll(cellBg.keys); addAll(cellInk.keys); addAll(cellBold.keys)
         }
-
-        // Clear old entries being removed or shifted
-        for ((k, _) in removed) applySnapshotRaw(k, CellSnapshot())
-        for ((oldK, _, _) in toShift) applySnapshotRaw(oldK, CellSnapshot())
-        for ((_, newK, snap) in toShift) applySnapshotRaw(newK, snap)
-
-        rowCount--
-        rebuildSparseIndices()
-        pushUndoOp(UndoOp.RowDelete(rowIndex, removed))
-        return true
-    }
-
-    private fun insertBlankRowAt(rowIndex: Int, restored: List<Pair<String, CellSnapshot>>) {
-        val allKeys = HashSet<String>()
-        allKeys.addAll(cellText.keys)
-        allKeys.addAll(cellBg.keys)
-        allKeys.addAll(cellInk.keys)
-        allKeys.addAll(cellBold.keys)
-
         val toShift = ArrayList<Triple<String, String, CellSnapshot>>()
         for (k in allKeys) {
             val sep = k.lastIndexOf('_')
@@ -299,16 +312,151 @@ class PlannerStore(private val context: Context) {
             val r = k.substring(sep + 1).toIntOrNull() ?: continue
             if (r >= rowIndex) {
                 val snap = getCellSnapshot(k)
-                if (!snap.isBlank()) {
-                    toShift.add(Triple(k, "${prefix}_${r + 1}", snap))
-                }
+                if (!snap.isBlank()) toShift.add(Triple(k, "${prefix}_${r + 1}", snap))
             }
         }
         for ((oldK, _, _) in toShift) applySnapshotRaw(oldK, CellSnapshot())
         for ((_, newK, snap) in toShift) applySnapshotRaw(newK, snap)
-        for ((k, snap) in restored) applySnapshotRaw(k, snap)
+        for ((k, snap) in inserted) applySnapshotRaw(k, snap)
         rowCount++
         rebuildSparseIndices()
+    }
+
+    private fun removeRowRaw(rowIndex: Int): List<Pair<String, CellSnapshot>> {
+        val allKeys = HashSet<String>().apply {
+            addAll(cellText.keys); addAll(cellBg.keys); addAll(cellInk.keys); addAll(cellBold.keys)
+        }
+        val removed = ArrayList<Pair<String, CellSnapshot>>()
+        val toShift = ArrayList<Triple<String, String, CellSnapshot>>()
+        for (k in allKeys) {
+            val sep = k.lastIndexOf('_')
+            if (sep <= 0) continue
+            val prefix = k.substring(0, sep)
+            val r = k.substring(sep + 1).toIntOrNull() ?: continue
+            val snap = getCellSnapshot(k)
+            if (snap.isBlank()) continue
+            if (r == rowIndex) removed.add(k to snap)
+            else if (r > rowIndex) toShift.add(Triple(k, "${prefix}_${r - 1}", snap))
+        }
+        for ((k, _) in removed) applySnapshotRaw(k, CellSnapshot())
+        for ((oldK, _, _) in toShift) applySnapshotRaw(oldK, CellSnapshot())
+        for ((_, newK, snap) in toShift) applySnapshotRaw(newK, snap)
+        rowCount = (rowCount - 1).coerceAtLeast(1)
+        rebuildSparseIndices()
+        return removed
+    }
+
+    private fun swapRowsRaw(rowA: Int, rowB: Int) {
+        if (rowA == rowB || rowA !in 0 until rowCount || rowB !in 0 until rowCount) return
+        val allPrefixes = HashSet<String>()
+        val scan = { map: Map<String, *> ->
+            for (k in map.keys) {
+                val sep = k.lastIndexOf('_')
+                if (sep <= 0) continue
+                val r = k.substring(sep + 1).toIntOrNull() ?: continue
+                if (r == rowA || r == rowB) allPrefixes.add(k.substring(0, sep))
+            }
+        }
+        scan(cellText); scan(cellBg); scan(cellInk); scan(cellBold)
+
+        for (prefix in allPrefixes) {
+            val kA = "${prefix}_$rowA"
+            val kB = "${prefix}_$rowB"
+            val sA = getCellSnapshot(kA)
+            val sB = getCellSnapshot(kB)
+            applySnapshotRaw(kA, sB)
+            applySnapshotRaw(kB, sA)
+        }
+        rebuildSparseIndices()
+    }
+
+    fun insertRowAbove(rowIndex: Int) {
+        val idx = rowIndex.coerceIn(0, rowCount)
+        shiftRowsDownFrom(idx)
+        pushUndoOp(UndoOp.RowInsert(idx))
+        if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
+    }
+
+    fun moveRow(rowIndex: Int, delta: Int): Boolean {
+        val target = rowIndex + delta
+        if (rowIndex !in 0 until rowCount || target !in 0 until rowCount) return false
+        swapRowsRaw(rowIndex, target)
+        pushUndoOp(UndoOp.RowMove(rowIndex, target))
+        if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
+        return true
+    }
+
+    private fun pruneTrash() {
+        val cutoff = System.currentTimeMillis() - TRASH_MAX_AGE_MS
+        trash.removeAll { it.deletedAt < cutoff }
+        if (trash.size > 60) {
+            trash.sortByDescending { it.deletedAt }
+            while (trash.size > 60) trash.removeAt(trash.size - 1)
+        }
+    }
+
+    fun deleteRow(rowIndex: Int): Boolean {
+        if (rowCount <= 1 || rowIndex < 0 || rowIndex >= rowCount) return false
+        val removed = removeRowRaw(rowIndex)
+        if (removed.isNotEmpty()) {
+            val trashCells = HashMap<String, CellSnapshot>()
+            var timeLabel = ""
+            for ((k, snap) in removed) {
+                val sep = k.lastIndexOf('_')
+                if (sep > 0) {
+                    val prefix = k.substring(0, sep)
+                    trashCells[prefix] = snap
+                    if (prefix == "t" && snap.text.isNotEmpty()) timeLabel = snap.text
+                }
+            }
+            val title = if (timeLabel.isNotEmpty()) "Row #${rowIndex + 1} ($timeLabel)" else "Row #${rowIndex + 1} (${removed.size} cells)"
+            trash.add(0, TrashEntry(UUID.randomUUID().toString(), "row", title, System.currentTimeMillis(), 0, trashCells))
+            pruneTrash()
+        }
+        pushUndoOp(UndoOp.RowDelete(rowIndex, removed))
+        if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
+        return true
+    }
+
+    fun restoreTrashEntry(id: String): String? {
+        pruneTrash()
+        val idx = trash.indexOfFirst { it.id == id }
+        if (idx < 0) return null
+        val entry = trash[idx]
+        if (entry.type == "row") {
+            val oldRows = rowCount
+            val newRow = rowCount
+            val changes = ArrayList<UndoOp.CellChange>()
+            for ((prefix, snap) in entry.cells) {
+                val k = "${prefix}_$newRow"
+                changes.add(UndoOp.CellChange(k, CellSnapshot(), snap))
+                applySnapshotRaw(k, snap)
+            }
+            rowCount++
+            pushUndoOp(UndoOp.BatchChange(changes, oldRows, rowCount))
+            trash.removeAt(idx)
+            if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
+            return "Restored at Row #${newRow + 1}"
+        } else if (entry.type == "day") {
+            val dayMap = HashMap<Int, CellSnapshot>()
+            for ((rStr, snap) in entry.cells) {
+                val r = rStr.toIntOrNull() ?: continue
+                dayMap[r] = snap
+            }
+            val targetOffset = entry.epochDay - todayEpochDay
+            pasteDay(targetOffset, dayMap)
+            trash.removeAt(idx)
+            return "Restored ${DateMath.shortDate(entry.epochDay)}"
+        }
+        return null
+    }
+
+    fun deleteTrashEntry(id: String) {
+        trash.removeAll { it.id == id }
+    }
+
+    fun emptyTrash() {
+        trash.clear()
     }
 
     fun undo(): Boolean {
@@ -319,17 +467,18 @@ class PlannerStore(private val context: Context) {
             is UndoOp.BatchChange -> {
                 for (ch in op.changes.asReversed()) applySnapshotRaw(ch.key, ch.oldSnap)
                 rowCount = op.oldRowCount.coerceAtLeast(1)
+                rebuildSparseIndices()
             }
             is UndoOp.RowAdd -> {
-                val allKeys = HashSet<String>().apply {
-                    addAll(cellText.keys); addAll(cellBg.keys); addAll(cellInk.keys); addAll(cellBold.keys)
-                }
-                for (k in allKeys) {
-                    if (parseRowFromKey(k) == op.rowIndex) applySnapshotRaw(k, CellSnapshot())
-                }
-                rowCount = (rowCount - 1).coerceAtLeast(1)
+                removeRowRaw(op.rowIndex)
             }
-            is UndoOp.RowDelete -> insertBlankRowAt(op.rowIndex, op.removed)
+            is UndoOp.RowInsert -> {
+                removeRowRaw(op.rowIndex)
+            }
+            is UndoOp.RowMove -> {
+                swapRowsRaw(op.rowA, op.rowB)
+            }
+            is UndoOp.RowDelete -> shiftRowsDownFrom(op.rowIndex, op.removed)
         }
         redoStack.addLast(op)
         if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
@@ -344,33 +493,12 @@ class PlannerStore(private val context: Context) {
             is UndoOp.BatchChange -> {
                 rowCount = max(rowCount, op.newRowCount)
                 for (ch in op.changes) applySnapshotRaw(ch.key, ch.newSnap)
-            }
-            is UndoOp.RowAdd -> {
-                rowCount = max(rowCount, op.rowIndex + 1)
-            }
-            is UndoOp.RowDelete -> {
-                // Re-apply delete without touching redo stack
-                val allKeys = HashSet<String>().apply {
-                    addAll(cellText.keys); addAll(cellBg.keys); addAll(cellInk.keys); addAll(cellBold.keys)
-                }
-                val removed = ArrayList<Pair<String, CellSnapshot>>()
-                val toShift = ArrayList<Triple<String, String, CellSnapshot>>()
-                for (k in allKeys) {
-                    val sep = k.lastIndexOf('_')
-                    if (sep <= 0) continue
-                    val prefix = k.substring(0, sep)
-                    val r = k.substring(sep + 1).toIntOrNull() ?: continue
-                    val snap = getCellSnapshot(k)
-                    if (snap.isBlank()) continue
-                    if (r == op.rowIndex) removed.add(k to snap)
-                    else if (r > op.rowIndex) toShift.add(Triple(k, "${prefix}_${r - 1}", snap))
-                }
-                for ((k, _) in removed) applySnapshotRaw(k, CellSnapshot())
-                for ((oldK, _, _) in toShift) applySnapshotRaw(oldK, CellSnapshot())
-                for ((_, newK, snap) in toShift) applySnapshotRaw(newK, snap)
-                rowCount = (rowCount - 1).coerceAtLeast(1)
                 rebuildSparseIndices()
             }
+            is UndoOp.RowAdd -> rowCount = max(rowCount, op.rowIndex + 1)
+            is UndoOp.RowInsert -> shiftRowsDownFrom(op.rowIndex)
+            is UndoOp.RowMove -> swapRowsRaw(op.rowA, op.rowB)
+            is UndoOp.RowDelete -> removeRowRaw(op.rowIndex)
         }
         undoStack.addLast(op)
         if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
@@ -414,18 +542,125 @@ class PlannerStore(private val context: Context) {
         return true
     }
 
+    fun carryPendingToTomorrow(colOffset: Int, move: Boolean): Int {
+        val srcEpoch = todayEpochDay + colOffset
+        val dstOffset = colOffset + 1
+        val keys = colKeys[srcEpoch]?.toList() ?: return 0
+
+        val pending = ArrayList<Pair<Int, CellSnapshot>>()
+        for (k in keys) {
+            val r = parseRowFromKey(k)
+            if (r < 0) continue
+            val snap = getCellSnapshot(k)
+            if (snap.bg == COLOR_RED || snap.bg == COLOR_YELLOW) {
+                pending.add(r to snap)
+            }
+        }
+        if (pending.isEmpty()) return 0
+        pending.sortBy { it.first }
+
+        val oldRows = rowCount
+        val changes = ArrayList<UndoOp.CellChange>()
+        val usedDstRows = HashSet<Int>()
+
+        for ((srcRow, snap) in pending) {
+            var targetRow = srcRow
+            var dstKey = keyFor(dstOffset, targetRow)
+            if (!getCellSnapshot(dstKey).isBlank() || targetRow in usedDstRows) {
+                var r = 0
+                while (r < rowCount + pending.size + 4) {
+                    val tryKey = keyFor(dstOffset, r)
+                    if (getCellSnapshot(tryKey).isBlank() && r !in usedDstRows) {
+                        targetRow = r
+                        dstKey = tryKey
+                        break
+                    }
+                    r++
+                }
+            }
+            usedDstRows.add(targetRow)
+            if (targetRow >= rowCount) rowCount = targetRow + 1
+
+            val oldDst = getCellSnapshot(dstKey)
+            changes.add(UndoOp.CellChange(dstKey, oldDst, snap))
+            applySnapshotRaw(dstKey, snap)
+
+            if (move) {
+                val srcKey = keyFor(colOffset, srcRow)
+                val oldSrc = getCellSnapshot(srcKey)
+                changes.add(UndoOp.CellChange(srcKey, oldSrc, CellSnapshot()))
+                applySnapshotRaw(srcKey, CellSnapshot())
+            }
+        }
+
+        if (changes.isNotEmpty()) {
+            pushUndoOp(UndoOp.BatchChange(changes, oldRows, rowCount))
+            if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
+        }
+        return pending.size
+    }
+
+    fun pushRevision(colOffset: Int, row: Int, dayOffsets: IntArray): Int {
+        val srcKey = keyFor(colOffset, row)
+        val srcSnap = getCellSnapshot(srcKey)
+        if (srcSnap.text.isBlank()) return 0
+        val revSnap = srcSnap.copy(bg = COLOR_YELLOW)
+
+        val oldRows = rowCount
+        val changes = ArrayList<UndoOp.CellChange>()
+        var placed = 0
+
+        for (d in dayOffsets) {
+            val targetCol = (colOffset + d).coerceIn(MIN_COL_OFFSET, MAX_COL_OFFSET)
+            var targetRow = row
+            var targetKey = keyFor(targetCol, targetRow)
+            if (!getCellSnapshot(targetKey).isBlank()) {
+                var r = 0
+                while (r < rowCount + 5) {
+                    val tryKey = keyFor(targetCol, r)
+                    if (getCellSnapshot(tryKey).isBlank()) {
+                        targetRow = r
+                        targetKey = tryKey
+                        break
+                    }
+                    r++
+                }
+            }
+            if (targetRow >= rowCount) rowCount = targetRow + 1
+            val oldTarget = getCellSnapshot(targetKey)
+            changes.add(UndoOp.CellChange(targetKey, oldTarget, revSnap))
+            applySnapshotRaw(targetKey, revSnap)
+            placed++
+        }
+
+        if (changes.isNotEmpty()) {
+            pushUndoOp(UndoOp.BatchChange(changes, oldRows, rowCount))
+            if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
+        }
+        return placed
+    }
+
     fun clearFullDay(colOffset: Int): Boolean {
         val epochDay = todayEpochDay + colOffset
         val keys = colKeys[epochDay]?.toList() ?: return false
         val changes = ArrayList<UndoOp.CellChange>()
+        val trashCells = HashMap<String, CellSnapshot>()
+
         for (k in keys) {
             val oldSnap = getCellSnapshot(k)
             if (!oldSnap.isBlank()) {
+                val r = parseRowFromKey(k)
+                if (r >= 0) trashCells[r.toString()] = oldSnap
                 changes.add(UndoOp.CellChange(k, oldSnap, CellSnapshot()))
                 applySnapshotRaw(k, CellSnapshot())
             }
         }
         if (changes.isEmpty()) return false
+        if (trashCells.isNotEmpty()) {
+            val label = "${DateMath.shortDate(epochDay)} (${trashCells.size} cells)"
+            trash.add(0, TrashEntry(UUID.randomUUID().toString(), "day", label, System.currentTimeMillis(), epochDay, trashCells))
+            pruneTrash()
+        }
         pushUndoOp(UndoOp.BatchChange(changes, rowCount, rowCount))
         if (searchQuery.isNotEmpty()) rebuildSearchIndex(resetIndex = false)
         return true
@@ -459,6 +694,56 @@ class PlannerStore(private val context: Context) {
         rowCount = newRows
         pushUndoOp(UndoOp.BatchChange(changes, oldRows, newRows))
         return true
+    }
+
+    fun computeProgressReport(): ProgressReport {
+        fun statsForDays(daysBack: Int): RangeStats {
+            var g = 0; var r = 0; var y = 0; var o = 0
+            for (d in 0 until daysBack) {
+                val ed = todayEpochDay - d
+                val keys = colKeys[ed] ?: continue
+                for (k in keys) {
+                    val bg = cellBg[k]
+                    val hasText = !cellText[k].isNullOrBlank()
+                    when (bg) {
+                        COLOR_GREEN -> g++
+                        COLOR_RED -> r++
+                        COLOR_YELLOW -> y++
+                        else -> if (hasText) o++
+                    }
+                }
+            }
+            return RangeStats(g, r, y, o)
+        }
+
+        val todayStats = statsForDays(1)
+        val weekStats = statsForDays(7)
+        val monthStats = statsForDays(30)
+
+        // Streak: count consecutive days ending Today (or Yesterday if Today has no green yet)
+        var greenStreak = 0
+        var startDay = todayEpochDay
+        val todayStat = colStats[todayEpochDay]
+        if (todayStat == null || todayStat[1] == 0) {
+            startDay = todayEpochDay - 1
+        }
+        for (d in 0..365) {
+            val st = colStats[startDay - d]
+            if (st != null && st[1] > 0) greenStreak++ else break
+        }
+
+        var perfectStreak = 0
+        var pStart = todayEpochDay
+        val pToday = colStats[todayEpochDay]
+        if (pToday == null || pToday[0] == 0 || pToday[1] < pToday[0]) {
+            pStart = todayEpochDay - 1
+        }
+        for (d in 0..365) {
+            val st = colStats[pStart - d]
+            if (st != null && st[0] > 0 && st[1] == st[0]) perfectStreak++ else break
+        }
+
+        return ProgressReport(todayStats, weekStats, monthStats, greenStreak, perfectStreak)
     }
 
     fun rebuildSearchIndex(resetIndex: Boolean) {
@@ -506,6 +791,9 @@ class PlannerStore(private val context: Context) {
         val rows: Int,
         val font: Double,
         val zoom: Double,
+        val colWidthScale: Double,
+        val dayCutoffHour: Int,
+        val readOnlyLock: Boolean,
         val bold: Boolean,
         val ink: Int,
         val box: Int,
@@ -513,28 +801,39 @@ class PlannerStore(private val context: Context) {
         val bgCopy: HashMap<String, Int>,
         val inkCopy: HashMap<String, Int>,
         val boldCopy: HashMap<String, Boolean>,
-        val templateCopy: HashMap<Int, CellSnapshot>
+        val templateCopy: HashMap<Int, CellSnapshot>,
+        val trashCopy: ArrayList<TrashEntry>
     )
 
-    private fun makeSaveBundle(): SaveBundle = SaveBundle(
-        rows = rowCount,
-        font = fontSizeSp.toDouble(),
-        zoom = zoomScale.toDouble(),
-        bold = activeBold,
-        ink = activeInk,
-        box = activeBoxColor,
-        textCopy = HashMap(cellText),
-        bgCopy = HashMap(cellBg),
-        inkCopy = HashMap(cellInk),
-        boldCopy = HashMap(cellBold),
-        templateCopy = HashMap(timeTemplate)
-    )
+    private fun makeSaveBundle(): SaveBundle {
+        pruneTrash()
+        return SaveBundle(
+            rows = rowCount,
+            font = fontSizeSp.toDouble(),
+            zoom = zoomScale.toDouble(),
+            colWidthScale = colWidthScale.toDouble(),
+            dayCutoffHour = dayCutoffHour,
+            readOnlyLock = readOnlyLock,
+            bold = activeBold,
+            ink = activeInk,
+            box = activeBoxColor,
+            textCopy = HashMap(cellText),
+            bgCopy = HashMap(cellBg),
+            inkCopy = HashMap(cellInk),
+            boldCopy = HashMap(cellBold),
+            templateCopy = HashMap(timeTemplate),
+            trashCopy = ArrayList(trash)
+        )
+    }
 
     private fun bundleToJson(b: SaveBundle): String {
         val root = JSONObject().apply {
             put("rows", b.rows)
             put("font", b.font)
             put("zoom", b.zoom)
+            put("colWidthScale", b.colWidthScale)
+            put("dayCutoffHour", b.dayCutoffHour)
+            put("readOnlyLock", b.readOnlyLock)
             put("bold", b.bold)
             put("ink", b.ink)
             put("box", b.box)
@@ -544,17 +843,40 @@ class PlannerStore(private val context: Context) {
             put("boldMap", JSONObject().apply { b.boldCopy.forEach { (k, v) -> if (v) put(k, true) } })
             put("timeTemplate", JSONObject().apply {
                 b.templateCopy.forEach { (r, snap) ->
-                    put(r.toString(), JSONObject().apply {
-                        put("t", snap.text)
-                        if (snap.bg != null) put("b", snap.bg)
-                        if (snap.ink != null) put("i", snap.ink)
-                        if (snap.bold != null) put("bd", snap.bold)
+                    put(r.toString(), snapToJson(snap))
+                }
+            })
+            put("trash", JSONArray().apply {
+                b.trashCopy.forEach { tr ->
+                    put(JSONObject().apply {
+                        put("id", tr.id)
+                        put("type", tr.type)
+                        put("label", tr.label)
+                        put("deletedAt", tr.deletedAt)
+                        put("epochDay", tr.epochDay)
+                        put("cells", JSONObject().apply {
+                            tr.cells.forEach { (k, snap) -> put(k, snapToJson(snap)) }
+                        })
                     })
                 }
             })
         }
         return root.toString()
     }
+
+    private fun snapToJson(snap: CellSnapshot): JSONObject = JSONObject().apply {
+        put("t", snap.text)
+        if (snap.bg != null) put("b", snap.bg)
+        if (snap.ink != null) put("i", snap.ink)
+        if (snap.bold != null) put("bd", snap.bold)
+    }
+
+    private fun snapFromJson(obj: JSONObject): CellSnapshot = CellSnapshot(
+        text = obj.optString("t", ""),
+        bg = if (obj.has("b")) obj.optInt("b") else null,
+        ink = if (obj.has("i")) obj.optInt("i") else null,
+        bold = if (obj.has("bd")) obj.optBoolean("bd") else null
+    )
 
     fun buildJsonString(): String = bundleToJson(makeSaveBundle())
 
@@ -569,7 +891,7 @@ class PlannerStore(private val context: Context) {
                 fos.flush()
                 try { fos.fd.sync() } catch (_: Throwable) {}
             }
-            if (target.exists()) {
+            if (target.exists() && target.length() > 16L) {
                 try {
                     if (bak.exists()) bak.delete()
                     target.copyTo(bak, overwrite = true)
@@ -587,16 +909,28 @@ class PlannerStore(private val context: Context) {
 
     fun saveAsync(writeDownloads: Boolean, onDone: (String) -> Unit) {
         val bundle = makeSaveBundle()
+        val hasContent = bundle.textCopy.isNotEmpty() || bundle.bgCopy.isNotEmpty()
+        val isSunday = Calendar.getInstance().get(Calendar.DAY_OF_WEEK) == Calendar.SUNDAY
         val label = SimpleDateFormat("dd MMM", Locale.US).format(Date())
         try {
             ioExecutor.execute {
                 val json = bundleToJson(bundle)
-                val okLocal = atomicWrite(File(context.filesDir, BACKUP_FILENAME), json)
-                if (writeDownloads) {
+                val targetLocal = File(context.filesDir, BACKUP_FILENAME)
+                val okLocal = atomicWrite(targetLocal, json)
+
+                // Separate weekly Sunday backup slot (protected from empty-sheet overwrite)
+                if (isSunday && hasContent) {
+                    atomicWrite(File(context.filesDir, SUNDAY_BACKUP_FILENAME), json)
+                }
+
+                if (writeDownloads && hasContent) {
                     try {
                         val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
                         if (dl != null && (dl.exists() || dl.mkdirs())) {
                             atomicWrite(File(dl, BACKUP_FILENAME), json)
+                            if (isSunday) {
+                                atomicWrite(File(dl, SUNDAY_BACKUP_FILENAME), json)
+                            }
                         }
                     } catch (_: Throwable) {}
                 }
@@ -608,14 +942,23 @@ class PlannerStore(private val context: Context) {
         }
     }
 
-    fun quickRestore(): Boolean {
+    fun quickRestore(preferSunday: Boolean = false): Boolean {
         val candidates = ArrayList<File>()
-        try {
-            val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-            if (dl != null) candidates.add(File(dl, BACKUP_FILENAME))
-        } catch (_: Throwable) {}
-        candidates.add(File(context.filesDir, BACKUP_FILENAME))
-        candidates.add(File(context.filesDir, "$BACKUP_FILENAME.bak"))
+        if (preferSunday) {
+            candidates.add(File(context.filesDir, SUNDAY_BACKUP_FILENAME))
+            try {
+                val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (dl != null) candidates.add(File(dl, SUNDAY_BACKUP_FILENAME))
+            } catch (_: Throwable) {}
+        } else {
+            try {
+                val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                if (dl != null) candidates.add(File(dl, BACKUP_FILENAME))
+            } catch (_: Throwable) {}
+            candidates.add(File(context.filesDir, BACKUP_FILENAME))
+            candidates.add(File(context.filesDir, "$BACKUP_FILENAME.bak"))
+            candidates.add(File(context.filesDir, SUNDAY_BACKUP_FILENAME))
+        }
         for (f in candidates) {
             if (f.exists() && f.length() > 2L) {
                 try {
@@ -632,6 +975,9 @@ class PlannerStore(private val context: Context) {
             val newRows = root.optInt("rows", 14).coerceAtLeast(1)
             val newFont = root.optDouble("font", 14.0).toFloat().coerceIn(10f, 22f)
             val newZoom = NativeEngine.clampZoomSafe(root.optDouble("zoom", 1.0).toFloat())
+            val newColW = root.optDouble("colWidthScale", 1.0).toFloat().coerceIn(0.7f, 2.0f)
+            val newCutoff = root.optInt("dayCutoffHour", 0).coerceIn(0, 8)
+            val newLock = root.optBoolean("readOnlyLock", false)
             val newBold = root.optBoolean("bold", false)
             val newInk = root.optInt("ink", COLOR_DEFAULT_INK)
             val newBox = root.optInt("box", COLOR_GREEN)
@@ -641,6 +987,7 @@ class PlannerStore(private val context: Context) {
             val newInkMap = HashMap<String, Int>()
             val newBoldMap = HashMap<String, Boolean>()
             val newTemplate = HashMap<Int, CellSnapshot>()
+            val newTrash = ArrayList<TrashEntry>()
 
             root.optJSONObject("text")?.let { o ->
                 val it = o.keys()
@@ -677,11 +1024,30 @@ class PlannerStore(private val context: Context) {
                     val rStr = it.next()
                     val r = rStr.toIntOrNull() ?: continue
                     val obj = o.optJSONObject(rStr) ?: continue
-                    newTemplate[r] = CellSnapshot(
-                        text = obj.optString("t", ""),
-                        bg = if (obj.has("b")) obj.optInt("b") else null,
-                        ink = if (obj.has("i")) obj.optInt("i") else null,
-                        bold = if (obj.has("bd")) obj.optBoolean("bd") else null
+                    newTemplate[r] = snapFromJson(obj)
+                }
+            }
+            root.optJSONArray("trash")?.let { arr ->
+                for (i in 0 until arr.length()) {
+                    val obj = arr.optJSONObject(i) ?: continue
+                    val cells = HashMap<String, CellSnapshot>()
+                    obj.optJSONObject("cells")?.let { cObj ->
+                        val it = cObj.keys()
+                        while (it.hasNext()) {
+                            val ck = it.next()
+                            val sv = cObj.optJSONObject(ck) ?: continue
+                            cells[ck] = snapFromJson(sv)
+                        }
+                    }
+                    newTrash.add(
+                        TrashEntry(
+                            id = obj.optString("id", UUID.randomUUID().toString()),
+                            type = obj.optString("type", "row"),
+                            label = obj.optString("label", "Item"),
+                            deletedAt = obj.optLong("deletedAt", System.currentTimeMillis()),
+                            epochDay = obj.optInt("epochDay", 0),
+                            cells = cells
+                        )
                     )
                 }
             }
@@ -689,6 +1055,10 @@ class PlannerStore(private val context: Context) {
             rowCount = newRows
             fontSizeSp = newFont
             zoomScale = newZoom
+            colWidthScale = newColW
+            dayCutoffHour = newCutoff
+            todayEpochDay = DateMath.todayEpochDay(dayCutoffHour)
+            readOnlyLock = newLock
             activeBold = newBold
             activeInk = newInk
             activeBoxColor = newBox
@@ -697,6 +1067,8 @@ class PlannerStore(private val context: Context) {
             cellInk.clear(); cellInk.putAll(newInkMap)
             cellBold.clear(); cellBold.putAll(newBoldMap)
             timeTemplate.clear(); timeTemplate.putAll(newTemplate)
+            trash.clear(); trash.addAll(newTrash)
+            pruneTrash()
             undoStack.clear()
             redoStack.clear()
             rebuildSparseIndices()
@@ -711,6 +1083,7 @@ class PlannerStore(private val context: Context) {
         val candidates = listOf(
             File(context.filesDir, BACKUP_FILENAME),
             File(context.filesDir, "$BACKUP_FILENAME.bak"),
+            File(context.filesDir, SUNDAY_BACKUP_FILENAME),
             try {
                 File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), BACKUP_FILENAME)
             } catch (_: Throwable) { null }

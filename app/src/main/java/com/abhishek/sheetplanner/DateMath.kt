@@ -1,11 +1,11 @@
 package com.abhishek.sheetplanner
 
 import java.util.Calendar
-import java.util.Locale
 
 data class HeaderLabel(
     val dayOfWeek: String,
     val line2: String,
+    val line2Short: String,
     val day: Int,
     val month: Int,
     val year: Int
@@ -18,8 +18,11 @@ object DateMath {
         "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"
     )
 
-    fun todayEpochDay(): Int {
+    fun todayEpochDay(cutoffHour: Int = 0): Int {
         val cal = Calendar.getInstance()
+        if (cutoffHour > 0) {
+            cal.add(Calendar.HOUR_OF_DAY, -cutoffHour)
+        }
         return daysFromCivil(
             cal.get(Calendar.YEAR),
             cal.get(Calendar.MONTH) + 1,
@@ -57,7 +60,18 @@ object DateMath {
         val y = c[0]
         val m = c[1]
         val d = c[2]
-        return String.format(Locale.US, "%04d-%02d-%02d", y, m, d)
+        val chars = CharArray(10)
+        chars[0] = ('0' + (y / 1000) % 10)
+        chars[1] = ('0' + (y / 100) % 10)
+        chars[2] = ('0' + (y / 10) % 10)
+        chars[3] = ('0' + y % 10)
+        chars[4] = '-'
+        chars[5] = ('0' + (m / 10) % 10)
+        chars[6] = ('0' + m % 10)
+        chars[7] = '-'
+        chars[8] = ('0' + (d / 10) % 10)
+        chars[9] = ('0' + d % 10)
+        return String(chars)
     }
 
     fun parseDateKeyToEpochDay(s: String): Int {
@@ -86,8 +100,10 @@ object DateMath {
         val d = c[2]
         val dow = DOW_NAMES[dayOfWeekIndex(epochDay)]
         val mon = MON_NAMES[m - 1]
-        val line2 = if (d == 1) "$d $mon '${y % 100}" else "$d $mon"
-        return HeaderLabel(dow, line2, d, m, y)
+        val yrShort = y % 100
+        val line2 = if (d == 1) "$d $mon '$yrShort" else "$d $mon"
+        val line2Short = if (d == 1) "$d/$m '$yrShort" else "$d/$m"
+        return HeaderLabel(dow, line2, line2Short, d, m, y)
     }
 
     fun shortDate(epochDay: Int): String {
