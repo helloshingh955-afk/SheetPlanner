@@ -22,8 +22,8 @@ import android.view.View
 import android.view.ViewGroup
 import android.widget.Button
 import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
-import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.Executors
@@ -31,8 +31,7 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
 
     companion object {
-        private const val REQ_EXPORT_SAF = 1001
-        private const val REQ_IMPORT_SAF = 1002
+        private const val REQ_OPEN_MENU = 1000
         private const val REQ_EXPORT_PNG = 1003
     }
 
@@ -41,6 +40,8 @@ class MainActivity : Activity() {
     private lateinit var searchBox: EditText
     private lateinit var searchStrip: LinearLayout
     private lateinit var matchCountTv: TextView
+    private lateinit var chipStrip: LinearLayout
+    private lateinit var chipsRow: LinearLayout
     private lateinit var stampBtn: Button
     private lateinit var lockBtn: Button
     private lateinit var undoBtn: Button
@@ -52,12 +53,18 @@ class MainActivity : Activity() {
     private val inkDots = ArrayList<View>()
     private val fontBtns = ArrayList<Pair<Float, Button>>()
 
-    private val handler = Handler(Looper.getMainLooper())
-    private val safExecutor = Executors.newSingleThreadExecutor()
+    private var lastActiveCol = 0
+    private var lastActiveRow = 0
+    private var lastHasActiveCell = false
+    private var seenUiVersion = 0
     private var pendingPngStartCol = 0
 
+    private val handler = Handler(Looper.getMainLooper())
+    private val safExecutor = Executors.newSingleThreadExecutor()
+
+    // 1.6s dirty-flag debounce so typing never triggers continuous JSON writes
     private val saveTask = Runnable {
-        store.saveAsync(writeDownloads = false) { status ->
+        store.saveStateAsync(force = false) { status ->
             updateStatusText(status)
         }
     }
@@ -84,7 +91,10 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        store = PlannerStore(this)
+        store = AppStore.get(this)
+        seenUiVersion = store.uiVersion
+        BackupScheduler.scheduleNextMonthly(this)
+
         gridView = PlannerGridView(
             context = this,
             store = store,
@@ -95,7 +105,13 @@ class MainActivity : Activity() {
             onCellLongPress = { col, row -> showCellMenu(col, row) },
             onDateHeaderLongPress = { col -> showDateHeaderMenu(col) },
             onTimeHeaderLongPress = { showTimeHeaderMenu() },
-            onSearchUpdated = { updateSearchStrip() }
+            onSearchUpdated = { updateSearchStrip() },
+            onActiveCellChanged = { hasCell, col, row ->
+                lastHasActiveCell = hasCell
+                lastActiveCol = col
+                lastActiveRow = row
+                updateChipStripVisibility(hasCell && !store.readOnlyLock && !store.stampMode)
+            }
         )
 
         val root = LinearLayout(this).apply {
@@ -105,6 +121,7 @@ class MainActivity : Activity() {
         root.addView(buildTopBar())
         root.addView(buildSearchStrip())
         root.addView(gridView, LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f))
+        root.addView(buildChipStrip())
         root.addView(buildBottomBar())
         setContentView(root)
 
@@ -115,9 +132,28 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (store.refreshTodayIfDateChanged()) {
+        val dateChanged = store.refreshTodayIfDateChanged()
+        val versionChanged = seenUiVersion != store.uiVersion
+        if (dateChanged || versionChanged) {
+            seenUiVersion = store.uiVersion
+            rebuildChipButtons()
+            syncAllUI()
             gridView.refreshAll(false)
-            updateSearchStrip()
+        }
+
+        val jc = store.pendingJumpCol
+        val jr = store.pendingJumpRow
+        if (jc != null && jr != null) {
+            store.pendingJumpCol = null
+            store.pendingJumpRow = null
+            gridView.jumpToCell(jc, jr, openEditor = false)
+        }
+
+        // Catch-up check for 12th monthly backup (single integer check on normal days — zero load)
+        if (store.isMonthlyBackupDueNow()) {
+            store.runBackupOverrideAsync(DateMath.currentYearMonth()) { ok, _ ->
+                if (ok) updateStatusText("12th Bkp")
+            }
         }
     }
 
@@ -125,43 +161,47 @@ class MainActivity : Activity() {
         super.onPause()
         handler.removeCallbacks(saveTask)
         gridView.commitPendingEdit()
-        gridView.hideEditor()
-        store.saveAsync(writeDownloads = true) { status ->
-            updateStatusText(status)
-        }
+        store.saveStateAsync(force = false)
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        handler.removeCallbacks(saveTask)
+        handler.removeCallbacks(searchTask)
         safExecutor.shutdown()
-        store.shutdown()
     }
 
     private fun scheduleSave() {
         handler.removeCallbacks(saveTask)
-        handler.postDelayed(saveTask, 320)
+        handler.postDelayed(saveTask, 1600L)
     }
 
     private fun updateStatusText(base: String) {
-        val prefix = if (store.dayCutoffHour > 0) "${store.dayCutoffHour}AM | " else ""
+        val prefix = if (store.dayCutoffHour > 0) "${store.dayCutoffHour}AM|" else ""
         backupTv.text = "$prefix$base"
+    }
+
+    private fun openMenuActivity() {
+        gridView.commitPendingEdit()
+        val intent = Intent(this, MenuActivity::class.java).apply {
+            putExtra(MenuActivity.EXTRA_ACTIVE_COL, lastActiveCol)
+            putExtra(MenuActivity.EXTRA_ACTIVE_ROW, lastActiveRow)
+            putExtra(MenuActivity.EXTRA_HAS_ACTIVE, lastHasActiveCell)
+            putExtra(MenuActivity.EXTRA_LEFT_COL, gridView.currentLeftColOffset())
+        }
+        startActivityForResult(intent, REQ_OPEN_MENU)
     }
 
     private fun showDatePickerJump() {
         val c = DateMath.civilFromDays(store.todayEpochDay)
         DatePickerDialog(this, { _, y, m, d ->
-            val targetEpoch = DateMath.daysFromCivil(y, m + 1, d)
-            gridView.jumpToEpochDay(targetEpoch)
+            gridView.jumpToEpochDay(DateMath.daysFromCivil(y, m + 1, d))
         }, c[0], c[1] - 1, c[2]).show()
     }
 
     private fun showRevisionPushDialog(col: Int, row: Int) {
         val options = arrayOf(
-            "+1 day",
-            "+3 days",
-            "+7 days",
-            "+15 days",
-            "+30 days",
+            "+1 day", "+3 days", "+7 days", "+15 days", "+30 days",
             "All (+1, +3, +7, +15, +30)"
         )
         AlertDialog.Builder(this)
@@ -181,9 +221,34 @@ class MainActivity : Activity() {
                     updateUndoRedoUI()
                     scheduleSave()
                     toast("Pushed to $n revision date(s)")
-                } else {
-                    toast("Cell mein pehle task likhein")
+                } else toast("Cell mein pehle task likhein")
+            }
+            .show()
+    }
+
+    private fun showRepeatQuickDialog(col: Int, row: Int) {
+        val options = arrayOf(
+            "Daily (next 14 days)",
+            "Daily (next 30 days)",
+            "Mon–Fri (next 30 days)",
+            "Weekly (next 8 weeks)"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Repeat Task")
+            .setItems(options) { _, which ->
+                val (mode, span) = when (which) {
+                    0 -> 0 to 14
+                    1 -> 0 to 30
+                    2 -> 1 to 30
+                    else -> 2 to 56
                 }
+                val n = store.repeatTask(col, row, mode, span)
+                if (n > 0) {
+                    gridView.refreshAll(true)
+                    updateUndoRedoUI()
+                    scheduleSave()
+                    toast("$n empty slots filled")
+                } else toast("Task khali hai ya slots bhare hue hain")
             }
             .show()
     }
@@ -196,19 +261,14 @@ class MainActivity : Activity() {
         val key = store.keyFor(col, row)
         val options = if (col == PlannerStore.TIME_COL) {
             arrayOf(
-                "Copy Cell",
-                "Paste Cell",
-                "Clear Cell",
-                "Insert Row Above",
-                "Move Row Up",
-                "Move Row Down",
-                "Delete Row (Trash)"
+                "Copy Cell", "Paste Cell", "Clear Cell",
+                "Insert Row Above", "Move Row Up", "Move Row Down", "Delete Row (Trash)"
             )
         } else {
             arrayOf(
-                "Copy Cell",
-                "Paste Cell",
+                "Copy Cell", "Paste Cell",
                 "Push Revision (+1/+3/+7/+15/+30d)",
+                "Repeat Task...",
                 "Clear Cell"
             )
         }
@@ -222,29 +282,21 @@ class MainActivity : Activity() {
                         2 -> clearCellAction(key)
                         3 -> {
                             store.insertRowAbove(row)
-                            gridView.refreshAll(true)
-                            updateUndoRedoUI()
-                            scheduleSave()
+                            gridView.refreshAll(true); updateUndoRedoUI(); scheduleSave()
                         }
                         4 -> {
                             if (store.moveRow(row, -1)) {
-                                gridView.refreshAll(true)
-                                updateUndoRedoUI()
-                                scheduleSave()
+                                gridView.refreshAll(true); updateUndoRedoUI(); scheduleSave()
                             } else toast("Upar koi row nahi hai")
                         }
                         5 -> {
                             if (store.moveRow(row, 1)) {
-                                gridView.refreshAll(true)
-                                updateUndoRedoUI()
-                                scheduleSave()
+                                gridView.refreshAll(true); updateUndoRedoUI(); scheduleSave()
                             } else toast("Niche koi row nahi hai")
                         }
                         6 -> {
                             if (store.deleteRow(row)) {
-                                gridView.refreshAll(true)
-                                updateUndoRedoUI()
-                                scheduleSave()
+                                gridView.refreshAll(true); updateUndoRedoUI(); scheduleSave()
                                 toast("Row Recycle Bin mein gaya")
                             } else toast("Kam se kam 1 row zaroori hai")
                         }
@@ -254,14 +306,15 @@ class MainActivity : Activity() {
                         0 -> copyCellAction(key)
                         1 -> pasteCellAction(key)
                         2 -> showRevisionPushDialog(col, row)
-                        3 -> clearCellAction(key)
+                        3 -> showRepeatQuickDialog(col, row)
+                        4 -> clearCellAction(key)
                     }
                 }
             }
             .show()
     }
 
-    private fun copyCellAction(key: String) {
+    private fun copyCellAction(key: Long) {
         val snap = store.getCellSnapshot(key)
         store.copiedCell = snap
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
@@ -269,31 +322,22 @@ class MainActivity : Activity() {
         toast("Copied")
     }
 
-    private fun pasteCellAction(key: String) {
+    private fun pasteCellAction(key: Long) {
         val snap = store.copiedCell
         val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
         val clipTxt = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
         if (snap != null && (clipTxt == null || clipTxt == snap.text)) {
             store.setCellSnapshot(key, snap, pushUndo = true)
-            gridView.refreshAll(true)
-            updateUndoRedoUI()
-            scheduleSave()
+            gridView.refreshAll(true); updateUndoRedoUI(); scheduleSave()
         } else if (!clipTxt.isNullOrEmpty()) {
-            val updated = store.getCellSnapshot(key).copy(text = clipTxt)
-            store.setCellSnapshot(key, updated, pushUndo = true)
-            gridView.refreshAll(true)
-            updateUndoRedoUI()
-            scheduleSave()
-        } else {
-            toast("Clipboard khali hai")
-        }
+            store.setCellSnapshot(key, store.getCellSnapshot(key).copy(text = clipTxt), pushUndo = true)
+            gridView.refreshAll(true); updateUndoRedoUI(); scheduleSave()
+        } else toast("Clipboard khali hai")
     }
 
-    private fun clearCellAction(key: String) {
+    private fun clearCellAction(key: Long) {
         store.setCellSnapshot(key, CellSnapshot(), pushUndo = true)
-        gridView.refreshAll(true)
-        updateUndoRedoUI()
-        scheduleSave()
+        gridView.refreshAll(true); updateUndoRedoUI(); scheduleSave()
     }
 
     private fun showDateHeaderMenu(colOffset: Int) {
@@ -373,9 +417,11 @@ class MainActivity : Activity() {
     }
 
     private fun showTimeHeaderMenu() {
+        val pinLabel = if (store.freezeFirstRow) "Unpin Row 1" else "Pin Row 1 (Goal Row)"
         val items = arrayOf(
             "Save Time Template",
             "Apply Time Template (${store.timeTemplate.size})",
+            pinLabel,
             "Jump to Date...",
             "Reset Zoom (1.0x)"
         )
@@ -389,240 +435,24 @@ class MainActivity : Activity() {
                         toast("Template saved ($n rows)")
                     }
                     1 -> {
-                        if (store.readOnlyLock) {
-                            toast("Lock OFF karein")
-                        } else if (store.applyTimeTemplate()) {
+                        if (store.readOnlyLock) toast("Lock OFF karein")
+                        else if (store.applyTimeTemplate()) {
                             gridView.refreshAll(true); updateUndoRedoUI(); scheduleSave()
                             toast("Template applied")
                         } else toast("Pehle Time Template save karein")
                     }
-                    2 -> showDatePickerJump()
-                    3 -> gridView.resetZoomAnchored(gridView.width * 0.5f, gridView.height * 0.5f)
+                    2 -> {
+                        store.freezeFirstRow = !store.freezeFirstRow
+                        store.markDirty()
+                        gridView.refreshAll(false)
+                        scheduleSave()
+                        toast(if (store.freezeFirstRow) "Row 1 pinned" else "Row 1 unpinned")
+                    }
+                    3 -> showDatePickerJump()
+                    4 -> gridView.resetZoomAnchored(gridView.width * 0.5f, gridView.height * 0.5f)
                 }
             }
             .show()
-    }
-
-    private fun showProgressDialog() {
-        val rep = store.computeProgressReport()
-        val msg = buildString {
-            append("TODAY (${DateMath.shortDate(store.todayEpochDay)})\n")
-            append("Green: ${rep.today.green} | Red: ${rep.today.red} | Yellow: ${rep.today.yellow} | Done: ${rep.today.percent}%\n\n")
-            append("LAST 7 DAYS\n")
-            append("Green: ${rep.last7.green} | Red: ${rep.last7.red} | Yellow: ${rep.last7.yellow} | Done: ${rep.last7.percent}%\n\n")
-            append("LAST 30 DAYS\n")
-            append("Green: ${rep.last30.green} | Red: ${rep.last30.red} | Yellow: ${rep.last30.yellow} | Done: ${rep.last30.percent}%\n\n")
-            append("STREAKS\n")
-            append("Active Green Streak: ${rep.greenStreak} day(s)\n")
-            append("All-Green Days Streak: ${rep.perfectStreak} day(s)")
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Progress Report")
-            .setMessage(msg)
-            .setPositiveButton("OK", null)
-            .show()
-    }
-
-    private fun showCutoffDialog() {
-        val hours = intArrayOf(0, 4, 5, 6)
-        val labels = arrayOf("12:00 AM (Standard)", "4:00 AM (Late night)", "5:00 AM (Nutan style)", "6:00 AM")
-        val checked = hours.indexOf(store.dayCutoffHour).coerceAtLeast(0)
-        AlertDialog.Builder(this)
-            .setTitle("Day Start Cutoff")
-            .setSingleChoiceItems(labels, checked) { dlg, which ->
-                store.setDayCutoff(hours[which])
-                updateStatusText("Cutoff set")
-                gridView.refreshAll(true)
-                scheduleSave()
-                dlg.dismiss()
-                toast("Today cutoff: ${labels[which]}")
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showFontAndWidthDialog() {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(18f), dp(12f), dp(18f), dp(6f))
-        }
-        val fontTv = TextView(this).apply {
-            text = "Font Size: ${store.fontSizeSp.toInt()} sp"
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.BLACK)
-        }
-        val fontBar = SeekBar(this).apply {
-            max = 12 // 10..22
-            progress = (store.fontSizeSp.toInt() - 10).coerceIn(0, 12)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    val sz = (10 + progress).toFloat()
-                    store.fontSizeSp = sz
-                    fontTv.text = "Font Size: ${sz.toInt()} sp"
-                    updateFontUI()
-                    gridView.refreshAll()
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) { scheduleSave() }
-            })
-        }
-        val widthTv = TextView(this).apply {
-            text = "Column Width: ${(store.colWidthScale * 100).toInt()}%"
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.BLACK)
-            setPadding(0, dp(12f), 0, 0)
-        }
-        val widthBar = SeekBar(this).apply {
-            max = 130 // 70%..200%
-            progress = ((store.colWidthScale - 0.7f) * 100f).toInt().coerceIn(0, 130)
-            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-                override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                    val scale = (70 + progress) / 100f
-                    store.colWidthScale = scale
-                    widthTv.text = "Column Width: ${(scale * 100).toInt()}%"
-                    gridView.refreshAll()
-                }
-                override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-                override fun onStopTrackingTouch(seekBar: SeekBar?) { scheduleSave() }
-            })
-        }
-        container.addView(fontTv)
-        container.addView(fontBar)
-        container.addView(widthTv)
-        container.addView(widthBar)
-
-        AlertDialog.Builder(this)
-            .setTitle("Font & Column Width")
-            .setView(container)
-            .setNeutralButton("Reset 100%") { _, _ ->
-                store.fontSizeSp = 14f
-                store.colWidthScale = 1.0f
-                updateFontUI()
-                gridView.refreshAll()
-                scheduleSave()
-            }
-            .setPositiveButton("Done", null)
-            .show()
-    }
-
-    private fun showRecycleBinDialog() {
-        if (store.trash.isEmpty()) {
-            toast("Recycle Bin khali hai (30-day retention)")
-            return
-        }
-        val labels = store.trash.map { tr ->
-            val daysAgo = ((System.currentTimeMillis() - tr.deletedAt) / 86400000L).toInt()
-            val age = if (daysAgo == 0) "today" else "${daysAgo}d ago"
-            "[${tr.type.uppercase()}] ${tr.label} ($age)"
-        }.toTypedArray()
-
-        AlertDialog.Builder(this)
-            .setTitle("Recycle Bin (${store.trash.size})")
-            .setItems(labels) { _, which ->
-                val entry = store.trash.getOrNull(which) ?: return@setItems
-                AlertDialog.Builder(this)
-                    .setTitle(entry.label)
-                    .setItems(arrayOf("Restore", "Delete Permanently")) { _, act ->
-                        if (act == 0) {
-                            val msg = store.restoreTrashEntry(entry.id)
-                            gridView.refreshAll(true)
-                            updateUndoRedoUI()
-                            scheduleSave()
-                            toast(msg ?: "Restore failed")
-                        } else {
-                            store.deleteTrashEntry(entry.id)
-                            scheduleSave()
-                            toast("Deleted permanently")
-                        }
-                    }
-                    .show()
-            }
-            .setNeutralButton("Empty Bin") { _, _ ->
-                store.emptyTrash()
-                scheduleSave()
-                toast("Recycle Bin cleared")
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showToolsMenu() {
-        gridView.commitPendingEdit()
-        val items = arrayOf(
-            "Progress Report & Streak",
-            "Carry Today Pending → Tomorrow (Copy)",
-            "Font Size & Column Width...",
-            "Day Start Cutoff (${if (store.dayCutoffHour == 0) "12 AM" else "${store.dayCutoffHour} AM"})",
-            "Recycle Bin (${store.trash.size})",
-            "Export Week as PNG",
-            "Quick Restore (Daily / .bak)",
-            "Restore Sunday Weekly Backup",
-            "Export Backup JSON (SAF)",
-            "Import Backup JSON (SAF)",
-            "Reset Zoom (1.0x)"
-        )
-        AlertDialog.Builder(this)
-            .setTitle("Tools & Backup")
-            .setItems(items) { _, which ->
-                when (which) {
-                    0 -> showProgressDialog()
-                    1 -> {
-                        if (store.readOnlyLock) toast("Lock OFF karein")
-                        else {
-                            val n = store.carryPendingToTomorrow(0, move = false)
-                            if (n > 0) {
-                                gridView.refreshAll(true); updateUndoRedoUI(); scheduleSave()
-                                toast("$n pending copied → tomorrow")
-                            } else toast("Today mein koi Red/Yellow box nahi")
-                        }
-                    }
-                    2 -> showFontAndWidthDialog()
-                    3 -> showCutoffDialog()
-                    4 -> showRecycleBinDialog()
-                    5 -> launchExportPngSaf(gridView.currentLeftColOffset())
-                    6 -> {
-                        if (store.quickRestore(preferSunday = false)) {
-                            syncAllUI(); gridView.refreshAll(true)
-                            toast("Daily backup restored")
-                        } else toast("Backup file nahi mili")
-                    }
-                    7 -> {
-                        if (store.quickRestore(preferSunday = true)) {
-                            syncAllUI(); gridView.refreshAll(true)
-                            toast("Sunday backup restored")
-                        } else toast("Sunday backup abhi available nahi")
-                    }
-                    8 -> launchExportSaf()
-                    9 -> launchImportSaf()
-                    10 -> gridView.resetZoomAnchored(gridView.width * 0.5f, gridView.height * 0.5f)
-                }
-            }
-            .show()
-    }
-
-    private fun launchExportSaf() {
-        try {
-            val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "application/json"
-                putExtra(Intent.EXTRA_TITLE, "SheetPlanner_${DateMath.epochDayToKey(store.todayEpochDay)}.json")
-            }
-            startActivityForResult(intent, REQ_EXPORT_SAF)
-        } catch (_: Throwable) {
-            toast("File picker available nahi hai")
-        }
-    }
-
-    private fun launchImportSaf() {
-        try {
-            val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
-                addCategory(Intent.CATEGORY_OPENABLE)
-                type = "*/*"
-            }
-            startActivityForResult(intent, REQ_IMPORT_SAF)
-        } catch (_: Throwable) {
-            toast("File picker available nahi hai")
-        }
     }
 
     private fun launchExportPngSaf(startCol: Int) {
@@ -642,52 +472,31 @@ class MainActivity : Activity() {
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
         if (resultCode != RESULT_OK) return
-        val uri = data?.data ?: return
 
-        when (requestCode) {
-            REQ_EXPORT_SAF -> {
-                val json = store.buildJsonString()
-                safExecutor.execute {
-                    val ok = try {
-                        contentResolver.openOutputStream(uri)?.use { os ->
-                            os.write(json.toByteArray(Charsets.UTF_8))
-                            os.flush()
-                        }
-                        true
-                    } catch (_: Throwable) { false }
-                    handler.post { toast(if (ok) "Backup exported" else "Export failed") }
-                }
+        if (requestCode == REQ_OPEN_MENU && data != null) {
+            if (data.getStringExtra(MenuActivity.EXTRA_ACTION) == MenuActivity.ACTION_EXPORT_PNG) {
+                val col = data.getIntExtra(MenuActivity.EXTRA_PNG_COL, gridView.currentLeftColOffset())
+                launchExportPngSaf(col)
             }
-            REQ_IMPORT_SAF -> {
-                safExecutor.execute {
-                    val content = try {
-                        contentResolver.openInputStream(uri)?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
-                    } catch (_: Throwable) { null }
-                    handler.post {
-                        if (!content.isNullOrEmpty() && store.importFromJson(content)) {
-                            syncAllUI(); gridView.refreshAll(true); scheduleSave()
-                            toast("Backup imported")
-                        } else toast("Invalid backup file")
+            return
+        }
+
+        if (requestCode == REQ_EXPORT_PNG) {
+            val uri = data?.data ?: return
+            val bmp = gridView.renderWeekBitmap(pendingPngStartCol) ?: run {
+                toast("PNG render failed")
+                return
+            }
+            safExecutor.execute {
+                val ok = try {
+                    contentResolver.openOutputStream(uri)?.use { os ->
+                        bmp.compress(Bitmap.CompressFormat.PNG, 95, os)
+                        os.flush()
                     }
-                }
-            }
-            REQ_EXPORT_PNG -> {
-                val bmp = gridView.renderWeekBitmap(pendingPngStartCol)
-                if (bmp == null) {
-                    toast("PNG render failed")
-                    return
-                }
-                safExecutor.execute {
-                    val ok = try {
-                        contentResolver.openOutputStream(uri)?.use { os ->
-                            bmp.compress(Bitmap.CompressFormat.PNG, 95, os)
-                            os.flush()
-                        }
-                        true
-                    } catch (_: Throwable) { false }
-                    finally { try { bmp.recycle() } catch (_: Throwable) {} }
-                    handler.post { toast(if (ok) "Week PNG exported" else "PNG save failed") }
-                }
+                    true
+                } catch (_: Throwable) { false }
+                finally { try { bmp.recycle() } catch (_: Throwable) {} }
+                handler.post { toast(if (ok) "Week PNG exported" else "PNG save failed") }
             }
         }
     }
@@ -711,6 +520,10 @@ class MainActivity : Activity() {
         searchStrip.visibility = View.VISIBLE
         val count = store.searchMatches.size
         matchCountTv.text = if (count == 0) "No match" else "${store.currentMatchIdx + 1}/$count"
+    }
+
+    private fun updateChipStripVisibility(show: Boolean) {
+        chipStrip.visibility = if (show && !store.readOnlyLock && !store.stampMode) View.VISIBLE else View.GONE
     }
 
     private fun dp(v: Float): Int =
@@ -738,16 +551,17 @@ class MainActivity : Activity() {
 
         val todayBtn = Button(this@MainActivity).apply {
             text = "Today"
-            textSize = 11f
+            textSize = 10.5f
+            isAllCaps = false
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#1E3A8A"))
             background = shape(Color.parseColor("#DBEAFE"), Color.parseColor("#1D4ED8"), 3)
-            minWidth = 0; minimumWidth = 0; minHeight = dp(34f); minimumHeight = dp(34f)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(33f); minimumHeight = dp(33f)
             setPadding(dp(6f), 0, dp(6f), 0)
             setOnClickListener { gridView.smoothScrollToToday() }
             setOnLongClickListener { showDatePickerJump(); true }
         }
-        addView(todayBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34f)).apply { rightMargin = dp(3f) })
+        addView(todayBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(33f)).apply { rightMargin = dp(3f) })
 
         searchBox = EditText(this@MainActivity).apply {
             hint = "Search..."
@@ -774,18 +588,19 @@ class MainActivity : Activity() {
                 }
             })
         }
-        addView(searchBox, LinearLayout.LayoutParams(0, dp(34f), 1f).apply { rightMargin = dp(3f) })
+        addView(searchBox, LinearLayout.LayoutParams(0, dp(33f), 1f).apply { rightMargin = dp(3f) })
 
         addView(Button(this@MainActivity).apply {
             text = "Go"
             textSize = 10.5f
+            isAllCaps = false
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#0F172A"))
             background = shape(Color.parseColor("#E2E8F0"), Color.parseColor("#334155"), 2)
-            minWidth = 0; minimumWidth = 0; minHeight = dp(34f); minimumHeight = dp(34f)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(33f); minimumHeight = dp(33f)
             setPadding(dp(5f), 0, dp(5f), 0)
             setOnClickListener { showDatePickerJump() }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34f)).apply { rightMargin = dp(3f) })
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(33f)).apply { rightMargin = dp(3f) })
 
         fun zoomBtn(lbl: String, delta: Float) = Button(this@MainActivity).apply {
             text = lbl
@@ -793,29 +608,30 @@ class MainActivity : Activity() {
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.BLACK)
             background = shape(Color.WHITE, Color.parseColor("#444444"), 2)
-            minWidth = 0; minimumWidth = 0; minHeight = dp(34f); minimumHeight = dp(34f)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(33f); minimumHeight = dp(33f)
             setPadding(0, 0, 0, 0)
             setOnClickListener { gridView.zoomByDelta(delta) }
         }
-        addView(zoomBtn("-", -0.2f), LinearLayout.LayoutParams(dp(25f), dp(34f)).apply { rightMargin = dp(2f) })
-        addView(zoomBtn("+", 0.2f), LinearLayout.LayoutParams(dp(25f), dp(34f)).apply { rightMargin = dp(3f) })
+        addView(zoomBtn("-", -0.2f), LinearLayout.LayoutParams(dp(24f), dp(33f)).apply { rightMargin = dp(2f) })
+        addView(zoomBtn("+", 0.2f), LinearLayout.LayoutParams(dp(24f), dp(33f)).apply { rightMargin = dp(3f) })
 
         listOf(12f to "S", 14f to "M", 16f to "L").forEach { (sz, lbl) ->
             val b = Button(this@MainActivity).apply {
                 text = lbl
                 textSize = 10.5f
                 setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-                minWidth = 0; minimumWidth = 0; minHeight = dp(34f); minimumHeight = dp(34f)
+                minWidth = 0; minimumWidth = 0; minHeight = dp(33f); minimumHeight = dp(33f)
                 setPadding(0, 0, 0, 0)
                 setOnClickListener {
                     store.fontSizeSp = sz
+                    store.markDirty()
                     updateFontUI()
                     gridView.refreshAll()
                     scheduleSave()
                 }
             }
             fontBtns.add(sz to b)
-            addView(b, LinearLayout.LayoutParams(dp(24f), dp(34f)).apply { rightMargin = dp(2f) })
+            addView(b, LinearLayout.LayoutParams(dp(23f), dp(33f)).apply { rightMargin = dp(2f) })
         }
     }
 
@@ -857,10 +673,74 @@ class MainActivity : Activity() {
         return searchStrip
     }
 
+    // Hidden during browsing; shows Quick Chips + Next/Down/Done only while editing a cell
+    private fun buildChipStrip(): View {
+        chipStrip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            setBackgroundColor(Color.parseColor("#F1F5F9"))
+            setPadding(dp(4f), dp(3f), dp(4f), dp(3f))
+        }
+
+        val hsv = HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false }
+        chipsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        hsv.addView(chipsRow)
+        chipStrip.addView(hsv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply { rightMargin = dp(4f) })
+        rebuildChipButtons()
+
+        fun navKey(lbl: String, bg: Int, fg: Int, onClick: () -> Unit) = Button(this).apply {
+            text = lbl
+            textSize = 11.5f
+            isAllCaps = false
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(fg)
+            background = shape(bg, Color.parseColor("#64748B"), 2)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(27f); minimumHeight = dp(27f)
+            setPadding(dp(7f), 0, dp(7f), 0)
+            setOnClickListener { onClick() }
+        }
+        chipStrip.addView(navKey("→", Color.WHITE, Color.BLACK) {
+            gridView.moveActiveCell(1, 0)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(27f)).apply { rightMargin = dp(2f) })
+
+        chipStrip.addView(navKey("↓", Color.WHITE, Color.BLACK) {
+            gridView.moveActiveCell(0, 1)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(27f)).apply { rightMargin = dp(2f) })
+
+        chipStrip.addView(navKey("✓", Color.parseColor("#DCFCE7"), Color.parseColor("#14532D")) {
+            gridView.hideEditor()
+            updateChipStripVisibility(false)
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(27f)))
+
+        return chipStrip
+    }
+
+    private fun rebuildChipButtons() {
+        chipsRow.removeAllViews()
+        store.quickChips.forEach { chip ->
+            val b = Button(this).apply {
+                text = chip
+                textSize = 10f
+                isAllCaps = false
+                setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                setTextColor(Color.parseColor("#0F172A"))
+                background = shape(Color.WHITE, Color.parseColor("#94A3B8"), 2, dp(4f).toFloat())
+                minWidth = 0; minimumWidth = 0; minHeight = dp(26f); minimumHeight = dp(26f)
+                setPadding(dp(7f), 0, dp(7f), 0)
+                setOnClickListener { gridView.insertChipText(chip) }
+            }
+            chipsRow.addView(b, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(26f)).apply { rightMargin = dp(4f) })
+        }
+    }
+
     private fun buildBottomBar(): View = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
         setBackgroundColor(Color.parseColor("#ECECEC"))
-        setPadding(dp(5f), dp(5f), dp(5f), dp(5f))
+        setPadding(dp(5f), dp(4f), dp(5f), dp(4f))
 
         val r1 = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -875,36 +755,43 @@ class MainActivity : Activity() {
                 }
             }
             boxViews.add(col to v)
-            r1.addView(v, LinearLayout.LayoutParams(boxSz, boxSz).apply { rightMargin = dp(4f) })
+            r1.addView(v, LinearLayout.LayoutParams(boxSz, boxSz).apply { rightMargin = dp(3f) })
         }
 
         stampBtn = Button(this@MainActivity).apply {
             text = "Stmp"
-            textSize = 10f
+            textSize = 9.5f
+            isAllCaps = false
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            minWidth = 0; minimumWidth = 0; minHeight = dp(31f); minimumHeight = dp(31f)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(30f); minimumHeight = dp(30f)
             setPadding(dp(5f), 0, dp(5f), 0)
             setOnClickListener {
                 if (store.readOnlyLock) { toast("Lock OFF karein"); return@setOnClickListener }
                 store.stampMode = !store.stampMode
-                if (store.stampMode) gridView.hideEditor()
+                if (store.stampMode) {
+                    gridView.hideEditor()
+                    updateChipStripVisibility(false)
+                }
                 updateStampUI()
                 toast(if (store.stampMode) "Stamp ON: tap cells to color" else "Stamp OFF")
             }
         }
-        r1.addView(stampBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(31f)).apply { leftMargin = dp(1f); rightMargin = dp(3f) })
+        r1.addView(stampBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30f)).apply { leftMargin = dp(1f); rightMargin = dp(3f) })
 
         lockBtn = Button(this@MainActivity).apply {
-            text = "Unlock"
+            text = "Edit"
             textSize = 9.5f
+            isAllCaps = false
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            minWidth = 0; minimumWidth = 0; minHeight = dp(31f); minimumHeight = dp(31f)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(30f); minimumHeight = dp(30f)
             setPadding(dp(5f), 0, dp(5f), 0)
             setOnClickListener {
                 store.readOnlyLock = !store.readOnlyLock
+                store.markDirty()
                 if (store.readOnlyLock) {
                     store.stampMode = false
                     gridView.hideEditor()
+                    updateChipStripVisibility(false)
                 }
                 updateLockUI()
                 updateStampUI()
@@ -912,16 +799,16 @@ class MainActivity : Activity() {
                 toast(if (store.readOnlyLock) "Read-Only Lock ON" else "Editing Unlocked")
             }
         }
-        r1.addView(lockBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(31f)))
+        r1.addView(lockBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30f)))
 
         r1.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
 
         undoBtn = Button(this@MainActivity).apply {
             text = "↩"
             contentDescription = "Undo"
-            textSize = 13.5f
+            textSize = 13f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            minWidth = 0; minimumWidth = 0; minHeight = dp(31f); minimumHeight = dp(31f)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(30f); minimumHeight = dp(30f)
             setPadding(dp(6f), 0, dp(6f), 0)
             setOnClickListener {
                 gridView.commitPendingEdit()
@@ -930,14 +817,14 @@ class MainActivity : Activity() {
                 }
             }
         }
-        r1.addView(undoBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(31f)).apply { rightMargin = dp(2f) })
+        r1.addView(undoBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30f)).apply { rightMargin = dp(2f) })
 
         redoBtn = Button(this@MainActivity).apply {
             text = "↪"
             contentDescription = "Redo"
-            textSize = 13.5f
+            textSize = 13f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            minWidth = 0; minimumWidth = 0; minHeight = dp(31f); minimumHeight = dp(31f)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(30f); minimumHeight = dp(30f)
             setPadding(dp(6f), 0, dp(6f), 0)
             setOnClickListener {
                 gridView.commitPendingEdit()
@@ -946,30 +833,31 @@ class MainActivity : Activity() {
                 }
             }
         }
-        r1.addView(redoBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(31f)).apply { rightMargin = dp(3f) })
+        r1.addView(redoBtn, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30f)).apply { rightMargin = dp(3f) })
 
         r1.addView(Button(this@MainActivity).apply {
             text = "+Row"
-            textSize = 10.5f
+            textSize = 10f
+            isAllCaps = false
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.WHITE)
             background = shape(Color.parseColor("#15803D"), Color.parseColor("#14532D"), 3)
             setPadding(dp(6f), 0, dp(6f), 0)
-            minWidth = 0; minimumWidth = 0; minHeight = dp(31f); minimumHeight = dp(31f)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(30f); minimumHeight = dp(30f)
             setOnClickListener { gridView.addRowAndScroll() }
-        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(31f)))
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(30f)))
         addView(r1)
 
         val r2 = LinearLayout(this@MainActivity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(5f), 0, 0)
+            setPadding(0, dp(4f), 0, 0)
         }
         boldBtn = Button(this@MainActivity).apply {
             text = "B"
-            textSize = 12.5f
+            textSize = 12f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
-            minWidth = 0; minimumWidth = 0; minHeight = dp(29f); minimumHeight = dp(29f)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(28f); minimumHeight = dp(28f)
             setPadding(0, 0, 0, 0)
             setOnClickListener {
                 store.activeBold = !store.activeBold
@@ -977,7 +865,7 @@ class MainActivity : Activity() {
                 gridView.setStickyBold(store.activeBold)
             }
         }
-        r2.addView(boldBtn, LinearLayout.LayoutParams(dp(29f), dp(29f)).apply { rightMargin = dp(5f) })
+        r2.addView(boldBtn, LinearLayout.LayoutParams(dp(28f), dp(28f)).apply { rightMargin = dp(5f) })
 
         inks.forEach { c ->
             val dot = View(this@MainActivity).apply {
@@ -988,7 +876,7 @@ class MainActivity : Activity() {
                 }
             }
             inkDots.add(dot)
-            r2.addView(dot, LinearLayout.LayoutParams(dp(21f), dp(21f)).apply { rightMargin = dp(4f) })
+            r2.addView(dot, LinearLayout.LayoutParams(dp(20f), dp(20f)).apply { rightMargin = dp(4f) })
         }
 
         r2.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
@@ -998,17 +886,18 @@ class MainActivity : Activity() {
             typeface = Typeface.MONOSPACE
             setTextColor(Color.DKGRAY)
         }
-        r2.addView(backupTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(5f) })
+        r2.addView(backupTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6f) })
 
         r2.addView(Button(this@MainActivity).apply {
-            text = "Tools"
-            textSize = 10f
+            text = "☰ Menu"
+            textSize = 10.5f
+            isAllCaps = false
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.parseColor("#1E3A8A"))
             background = shape(Color.parseColor("#DBEAFE"), Color.parseColor("#1D4ED8"), 2)
             minWidth = 0; minimumWidth = 0; minHeight = dp(28f); minimumHeight = dp(28f)
-            setPadding(dp(7f), 0, dp(7f), 0)
-            setOnClickListener { showToolsMenu() }
+            setPadding(dp(8f), 0, dp(8f), 0)
+            setOnClickListener { openMenuActivity() }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28f)))
 
         addView(r2)

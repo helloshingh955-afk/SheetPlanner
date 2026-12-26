@@ -20,9 +20,7 @@ object DateMath {
 
     fun todayEpochDay(cutoffHour: Int = 0): Int {
         val cal = Calendar.getInstance()
-        if (cutoffHour > 0) {
-            cal.add(Calendar.HOUR_OF_DAY, -cutoffHour)
-        }
+        if (cutoffHour > 0) cal.add(Calendar.HOUR_OF_DAY, -cutoffHour)
         return daysFromCivil(
             cal.get(Calendar.YEAR),
             cal.get(Calendar.MONTH) + 1,
@@ -57,9 +55,7 @@ object DateMath {
 
     fun epochDayToKey(epochDay: Int): String {
         val c = civilFromDays(epochDay)
-        val y = c[0]
-        val m = c[1]
-        val d = c[2]
+        val y = c[0]; val m = c[1]; val d = c[2]
         val chars = CharArray(10)
         chars[0] = ('0' + (y / 1000) % 10)
         chars[1] = ('0' + (y / 100) % 10)
@@ -95,9 +91,7 @@ object DateMath {
 
     fun buildHeaderLabel(epochDay: Int): HeaderLabel {
         val c = civilFromDays(epochDay)
-        val y = c[0]
-        val m = c[1]
-        val d = c[2]
+        val y = c[0]; val m = c[1]; val d = c[2]
         val dow = DOW_NAMES[dayOfWeekIndex(epochDay)]
         val mon = MON_NAMES[m - 1]
         val yrShort = y % 100
@@ -109,5 +103,12 @@ object DateMath {
     fun shortDate(epochDay: Int): String {
         val c = civilFromDays(epochDay)
         return "${c[2]} ${MON_NAMES[c[1] - 1]} ${c[0]}"
+    }
+
+    fun currentYearMonth(): String {
+        val cal = Calendar.getInstance()
+        val y = cal.get(Calendar.YEAR)
+        val m = cal.get(Calendar.MONTH) + 1
+        return if (m < 10) "$y-0$m" else "$y-$m"
     }
 }

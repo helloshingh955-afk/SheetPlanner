@@ -25,6 +25,7 @@ import android.view.VelocityTracker
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.inputmethod.InputMethodManager
+import android.widget.EdgeEffect
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.OverScroller
@@ -43,7 +44,9 @@ private data class CachedLayout(
     val textSizePx: Float,
     val bold: Boolean,
     val align: Layout.Alignment,
-    val layout: StaticLayout
+    val layout: StaticLayout,
+    var cachedQuery: String = "",
+    var cachedHighlightPath: Path? = null
 )
 
 class PlannerGridView(
@@ -53,7 +56,8 @@ class PlannerGridView(
     private val onCellLongPress: (colOffset: Int, row: Int) -> Unit,
     private val onDateHeaderLongPress: (colOffset: Int) -> Unit,
     private val onTimeHeaderLongPress: () -> Unit,
-    private val onSearchUpdated: () -> Unit
+    private val onSearchUpdated: () -> Unit,
+    private val onActiveCellChanged: ((hasCell: Boolean, colOffset: Int, row: Int) -> Unit)? = null
 ) : FrameLayout(context) {
 
     // Double-precision column scroll offset (0.0 = Today)
@@ -64,7 +68,7 @@ class PlannerGridView(
     private var activeRow = 0
     private var hasActiveCell = false
 
-    private var pendingEditKey: String? = null
+    private var pendingEditKey: Long? = null
     private var pendingEditStart = CellSnapshot()
     private var suppressEditorCallback = false
 
@@ -72,22 +76,34 @@ class PlannerGridView(
     private var rowHeights = FloatArray(1)
     private var rowPrefixSum = FloatArray(2)
 
-    // True access-ordered LRU layout cache (evicts oldest entry, never clears everything!)
+    // True access-ordered LRU layout cache keyed by packed Long (zero String allocations!)
     private val maxLayoutCache = 800
-    private val layoutCache = LinkedHashMap<String, CachedLayout>(256, 0.75f, true)
+    private val layoutCache = LinkedHashMap<Long, CachedLayout>(256, 0.75f, true)
+    private var timeHintLayout: CachedLayout? = null
     private val headerCache = LinkedHashMap<Int, HeaderLabel>(128, 0.75f, true)
     private val maxHeaderCache = 400
 
     // Pre-allocated frame scratch buffers for zero-GC onDraw
     private var visColEpoch = IntArray(32)
-    private var visColPrefix = Array(32) { "" }
     private var visColHeaders = arrayOfNulls<HeaderLabel>(32)
     private var gridLinesBuf = FloatArray(512)
-    private val highlightPath = Path()
     private val scrollbarRect = RectF()
     private var lastScrollTimeMs = 0L
 
-    private val timeRegex = Regex("^\\s*(\\d{1,2})(?::(\\d{2}))?\\s*([aApP][mM])?\\b")
+    // Cached current minute (updated at most every 15s, zero Calendar alloc in onDraw)
+    private var cachedNowMins = 0
+    private var lastNowMinCheckMs = 0L
+
+    // GPU Pinch-Zoom matrix preview state
+    private var isPinching = false
+    private var pinchFactor = 1f
+    private var pinchFocusX = 0f
+    private var pinchFocusY = 0f
+    private var wasEditorOpenBeforePinch = false
+
+    // Overscroll EdgeEffects
+    private val topEdge = EdgeEffect(context).apply { color = Color.parseColor("#64748B") }
+    private val bottomEdge = EdgeEffect(context).apply { color = Color.parseColor("#64748B") }
 
     // Touch / Fling / Axis Lock
     private val scroller = OverScroller(context)
@@ -101,6 +117,7 @@ class PlannerGridView(
     private var axisLock = 0
     private var flingAnchorCol = 0.0
     private var flingAnchorY = 0f
+    private var prevFlingY = 0
     private var isAnimatingScroll = false
     private var stoppedFlingOnDown = false
     private var lastScaleEndTime = 0L
@@ -115,6 +132,10 @@ class PlannerGridView(
     private val monthDividerPaint = Paint().apply {
         style = Paint.Style.STROKE
         color = Color.parseColor("#0F172A")
+    }
+    private val pinDividerPaint = Paint().apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#1E3A8A")
     }
     private val activeBorderPaint = Paint().apply {
         style = Paint.Style.STROKE
@@ -208,6 +229,7 @@ class PlannerGridView(
             }
         })
         addView(editor, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        refreshNowMinutesCache(force = true)
         rebuildRowHeightsAndPrefix()
     }
 
@@ -215,16 +237,38 @@ class PlannerGridView(
         TypedValue.applyDimension(TypedValue.COMPLEX_UNIT_DIP, v, resources.displayMetrics)
 
     private fun timeColWidth(): Float = max(dp(56f), dp(78f) * store.zoomScale.coerceIn(0.75f, 1.35f))
-    private fun headerHeight(): Float = dp(52f)
+    private fun headerHeight(): Float = dp(54f)
     private fun colWidth(): Float = max(dp(72f), dp(128f) * store.colWidthScale * store.zoomScale)
     private fun baseRowHeight(): Float = max(dp(44f), dp(62f) * store.zoomScale)
 
-    fun currentLeftColOffset(): Int = floor(scrollXCol).toInt().coerceIn(PlannerStore.MIN_COL_OFFSET, PlannerStore.MAX_COL_OFFSET)
+    private fun pinnedOffset(): Float =
+        if (store.freezeFirstRow && store.rowCount >= 1) rowHeightAt(0) else 0f
+
+    private fun stickyTopY(): Float = headerHeight() + pinnedOffset()
+
+    fun currentLeftColOffset(): Int =
+        floor(scrollXCol).toInt().coerceIn(PlannerStore.MIN_COL_OFFSET, PlannerStore.MAX_COL_OFFSET)
+
+    fun hasActiveEditableCell(): Boolean = hasActiveCell && !store.readOnlyLock
+
+    fun refreshNowMinutesCache(force: Boolean = false) {
+        val nowMs = SystemClock.uptimeMillis()
+        if (!force && nowMs - lastNowMinCheckMs < 15_000L) return
+        lastNowMinCheckMs = nowMs
+        val cal = Calendar.getInstance()
+        var total = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
+        if (store.dayCutoffHour > 0 && total < store.dayCutoffHour * 60) total += 1440
+        cachedNowMins = total
+    }
 
     private fun markScrollActive() {
         lastScrollTimeMs = SystemClock.uptimeMillis()
         removeCallbacks(fadeScrollbarRunnable)
         postDelayed(fadeScrollbarRunnable, 950L)
+    }
+
+    private fun notifyActiveCell() {
+        onActiveCellChanged?.invoke(hasActiveCell, activeCol, activeRow)
     }
 
     private fun getHeaderInfo(epochDay: Int): HeaderLabel {
@@ -238,15 +282,16 @@ class PlannerGridView(
     }
 
     private fun getOrBuildLayout(
-        cacheKey: String,
+        cacheKey: Long,
+        isHint: Boolean,
         text: String,
         widthPx: Int,
         bold: Boolean,
         align: Layout.Alignment
-    ): StaticLayout {
+    ): CachedLayout {
         val szPx = dp(store.fontSizeSp * store.zoomScale)
         val w = widthPx.coerceAtLeast(24)
-        val existing = layoutCache[cacheKey]
+        val existing = if (isHint) timeHintLayout else layoutCache[cacheKey]
         if (existing != null &&
             existing.text == text &&
             existing.widthPx == w &&
@@ -254,11 +299,7 @@ class PlannerGridView(
             existing.bold == bold &&
             existing.align == align
         ) {
-            return existing.layout
-        }
-        if (layoutCache.size >= maxLayoutCache) {
-            val it = layoutCache.entries.iterator()
-            if (it.hasNext()) { it.next(); it.remove() }
+            return existing
         }
         textPaint.textSize = szPx
         textPaint.isFakeBoldText = bold
@@ -268,8 +309,17 @@ class PlannerGridView(
             .setIncludePad(true)
             .build()
         textPaint.isFakeBoldText = false
-        layoutCache[cacheKey] = CachedLayout(text, w, szPx, bold, align, built)
-        return built
+        val entry = CachedLayout(text, w, szPx, bold, align, built)
+        if (isHint) {
+            timeHintLayout = entry
+        } else {
+            if (layoutCache.size >= maxLayoutCache) {
+                val it = layoutCache.entries.iterator()
+                if (it.hasNext()) { it.next(); it.remove() }
+            }
+            layoutCache[cacheKey] = entry
+        }
+        return entry
     }
 
     private fun measureRowHeight(row: Int): Float {
@@ -282,10 +332,10 @@ class PlannerGridView(
         for (k in keys) {
             val txt = store.cellText[k] ?: continue
             if (txt.isEmpty()) continue
-            val isTime = k.startsWith("t_")
+            val isTime = PlannerStore.unpackEpochDay(k) == PlannerStore.TIME_COL
             val w = if (isTime) timeW else cellW
             val align = if (isTime) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL
-            val lay = getOrBuildLayout(k, txt, w, store.cellBold[k] == true, align)
+            val lay = getOrBuildLayout(k, false, txt, w, store.cellBold[k] == true, align).layout
             val needed = lay.height + dp(16f)
             if (needed > maxH) maxH = needed
         }
@@ -325,24 +375,42 @@ class PlannerGridView(
     private fun totalRowsHeight(): Float =
         if (rowPrefixSum.size > store.rowCount) rowPrefixSum[store.rowCount] else 0f
 
+    private fun maxScrollY(): Float {
+        val viewH = (height - stickyTopY()).coerceAtLeast(1f)
+        val scrollableH = (totalRowsHeight() - pinnedOffset()).coerceAtLeast(0f)
+        return max(0f, scrollableH - viewH)
+    }
+
+    private fun rowScreenTop(row: Int): Float {
+        if (store.freezeFirstRow && row == 0) return headerHeight()
+        return rowTop(row) - scrollYPos + headerHeight()
+    }
+
     private fun clampScroll() {
         val cW = colWidth().toDouble()
         val viewW = (width - timeColWidth()).coerceAtLeast(1f).toDouble()
         val maxCol = PlannerStore.MAX_COL_OFFSET - (viewW / cW) + 1.0
-        scrollXCol = scrollXCol.coerceIn(PlannerStore.MIN_COL_OFFSET.toDouble(), max(PlannerStore.MIN_COL_OFFSET.toDouble(), maxCol))
-
-        val viewH = (height - headerHeight()).coerceAtLeast(1f)
-        val maxY = max(0f, totalRowsHeight() - viewH)
-        scrollYPos = scrollYPos.coerceIn(0f, maxY)
+        scrollXCol = scrollXCol.coerceIn(
+            PlannerStore.MIN_COL_OFFSET.toDouble(),
+            max(PlannerStore.MIN_COL_OFFSET.toDouble(), maxCol)
+        )
+        scrollYPos = scrollYPos.coerceIn(0f, maxScrollY())
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
         super.onSizeChanged(w, h, oldw, oldh)
+        topEdge.setSize(w, h)
+        bottomEdge.setSize(w, h)
         clampScroll()
         if (hasActiveCell && editor.visibility == View.VISIBLE) {
             positionEditor()
             if (h < oldh) ensureActiveCellVisible()
         }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        refreshNowMinutesCache(force = true)
     }
 
     override fun onDetachedFromWindow() {
@@ -356,14 +424,31 @@ class PlannerGridView(
     override fun computeScroll() {
         if (isAnimatingScroll && scroller.computeScrollOffset()) {
             val cW = colWidth().toDouble()
+            val prevY = scrollYPos
+            val maxY = maxScrollY()
+            val targetY = flingAnchorY + scroller.currY
+            val dyStep = scroller.currY - prevFlingY
+            prevFlingY = scroller.currY
+
             scrollXCol = flingAnchorCol + scroller.currX / cW
-            scrollYPos = flingAnchorY + scroller.currY
+            if (targetY < 0f && prevY >= 0f && dyStep < 0) {
+                topEdge.onAbsorb(abs(scroller.currVelocity.toInt()).coerceAtLeast(250))
+                scrollYPos = 0f
+            } else if (targetY > maxY && prevY <= maxY && dyStep > 0) {
+                bottomEdge.onAbsorb(abs(scroller.currVelocity.toInt()).coerceAtLeast(250))
+                scrollYPos = maxY
+            } else {
+                scrollYPos = targetY
+            }
             clampScroll()
             markScrollActive()
             if (hasActiveCell && editor.visibility == View.VISIBLE) positionEditor()
             postInvalidateOnAnimation()
         } else if (isAnimatingScroll) {
             isAnimatingScroll = false
+        }
+        if (!topEdge.isFinished || !bottomEdge.isFinished) {
+            postInvalidateOnAnimation()
         }
     }
 
@@ -376,10 +461,11 @@ class PlannerGridView(
         stopFling()
         markScrollActive()
         val cW = colWidth().toDouble()
-        val viewH = (height - headerHeight()).coerceAtLeast(1f)
-        val clampedY = targetY.coerceIn(0f, max(0f, totalRowsHeight() - viewH))
-        val clampedCol = targetCol.coerceIn(PlannerStore.MIN_COL_OFFSET.toDouble(), PlannerStore.MAX_COL_OFFSET.toDouble())
-
+        val clampedY = targetY.coerceIn(0f, maxScrollY())
+        val clampedCol = targetCol.coerceIn(
+            PlannerStore.MIN_COL_OFFSET.toDouble(),
+            PlannerStore.MAX_COL_OFFSET.toDouble()
+        )
         val dxPx = ((clampedCol - scrollXCol) * cW).roundToInt()
         val dyPx = (clampedY - scrollYPos).roundToInt()
         if (abs(dxPx) > width * 6 || abs(dyPx) > height * 6 || (abs(dxPx) < 4 && abs(dyPx) < 4)) {
@@ -392,6 +478,7 @@ class PlannerGridView(
         }
         flingAnchorCol = scrollXCol
         flingAnchorY = scrollYPos
+        prevFlingY = 0
         isAnimatingScroll = true
         scroller.startScroll(0, 0, dxPx, dyPx, durationMs)
         postInvalidateOnAnimation()
@@ -420,6 +507,27 @@ class PlannerGridView(
         smoothScrollTo(offset.toDouble(), scrollYPos, 320)
     }
 
+    fun jumpToCell(colOffset: Int, row: Int, openEditor: Boolean = false) {
+        commitPendingEdit()
+        hideEditor()
+        val safeRow = row.coerceIn(0, (store.rowCount - 1).coerceAtLeast(0))
+        val targetCol = if (colOffset == PlannerStore.TIME_COL) scrollXCol else (colOffset - 0.15)
+        val targetY = if (store.freezeFirstRow && safeRow == 0) 0f
+                      else max(0f, rowTop(safeRow) - pinnedOffset() - dp(24f))
+        scrollXCol = targetCol.coerceIn(PlannerStore.MIN_COL_OFFSET.toDouble(), PlannerStore.MAX_COL_OFFSET.toDouble())
+        scrollYPos = targetY.coerceIn(0f, maxScrollY())
+        clampScroll()
+        activeCol = colOffset
+        activeRow = safeRow
+        hasActiveCell = true
+        notifyActiveCell()
+        if (openEditor && !store.readOnlyLock) {
+            openCell(colOffset, safeRow)
+        } else {
+            invalidate()
+        }
+    }
+
     fun jumpToMatch(match: SearchMatch?) {
         if (match == null) {
             invalidate()
@@ -428,7 +536,8 @@ class PlannerGridView(
         commitPendingEdit()
         hideEditor()
         val targetCol = if (match.colOffset == PlannerStore.TIME_COL) scrollXCol else match.colOffset - 0.25
-        val targetY = max(0f, rowTop(match.row) - dp(36f))
+        val targetY = if (store.freezeFirstRow && match.row == 0) 0f
+                      else max(0f, rowTop(match.row) - pinnedOffset() - dp(36f))
         smoothScrollTo(targetCol, targetY, 280)
     }
 
@@ -438,22 +547,23 @@ class PlannerGridView(
         if (abs(nextZoom - prevZoom) < 0.002f) return
 
         val prevTimeW = timeColWidth()
-        val hH = headerHeight()
+        val sTop = stickyTopY()
         val fx = (focusScreenX - prevTimeW).coerceAtLeast(0f).toDouble()
-        val fy = (focusScreenY - hH).coerceAtLeast(0f)
+        val fy = (focusScreenY - sTop).coerceAtLeast(0f)
 
         val anchorCol = scrollXCol + fx / colWidth().toDouble()
-        val prevTotalH = totalRowsHeight().coerceAtLeast(1f)
-        val anchorYRatio = (scrollYPos + fy) / prevTotalH
+        val prevScrollH = (totalRowsHeight() - pinnedOffset()).coerceAtLeast(1f)
+        val anchorYRatio = (scrollYPos + fy) / prevScrollH
 
         store.zoomScale = nextZoom
         layoutCache.clear()
+        timeHintLayout = null
         rebuildRowHeightsAndPrefix()
 
         val newColW = colWidth().toDouble()
-        val newTotalH = totalRowsHeight().coerceAtLeast(1f)
+        val newScrollH = (totalRowsHeight() - pinnedOffset()).coerceAtLeast(1f)
         scrollXCol = anchorCol - fx / newColW
-        scrollYPos = anchorYRatio * newTotalH - fy
+        scrollYPos = anchorYRatio * newScrollH - fy
         clampScroll()
         markScrollActive()
 
@@ -466,13 +576,15 @@ class PlannerGridView(
 
     fun zoomByDelta(delta: Float) {
         val cx = timeColWidth() + (width - timeColWidth()) * 0.5f
-        val cy = headerHeight() + (height - headerHeight()) * 0.5f
+        val cy = stickyTopY() + (height - stickyTopY()) * 0.5f
         applyZoomAnchored(store.zoomScale + delta, cx, cy)
+        store.markDirty()
         onStateChanged()
     }
 
     fun resetZoomAnchored(fx: Float, fy: Float) {
         applyZoomAnchored(1.0f, fx, fy)
+        store.markDirty()
         onStateChanged()
     }
 
@@ -488,9 +600,8 @@ class PlannerGridView(
         commitPendingEdit()
         val newRow = store.addRow()
         rebuildRowHeightsAndPrefix()
-        val maxY = max(0f, totalRowsHeight() - (height - headerHeight()))
-        scrollYPos = maxY
-        val targetCol = if (hasActiveCell && activeCol != PlannerStore.TIME_COL) activeCol else floor(scrollXCol).toInt()
+        scrollYPos = maxScrollY()
+        val targetCol = if (hasActiveCell && activeCol != PlannerStore.TIME_COL) activeCol else currentLeftColOffset()
         openCell(targetCol, newRow)
         invalidate()
         onStateChanged()
@@ -498,6 +609,7 @@ class PlannerGridView(
 
     fun applyBoxColorToActive(color: Int) {
         store.activeBoxColor = color
+        store.markDirty()
         if (store.readOnlyLock) return
         if (!store.stampMode && hasActiveCell) {
             commitPendingEdit()
@@ -512,6 +624,7 @@ class PlannerGridView(
 
     fun setStickyBold(bold: Boolean) {
         store.activeBold = bold
+        store.markDirty()
         if (store.readOnlyLock) return
         if (hasActiveCell) {
             commitPendingEdit()
@@ -530,6 +643,7 @@ class PlannerGridView(
 
     fun setStickyInk(color: Int) {
         store.activeInk = color
+        store.markDirty()
         if (store.readOnlyLock) return
         if (hasActiveCell) {
             commitPendingEdit()
@@ -543,7 +657,78 @@ class PlannerGridView(
         }
     }
 
+    fun insertChipText(chip: String) {
+        if (store.readOnlyLock || chip.isEmpty()) return
+        if (!hasActiveCell) {
+            openCell(currentLeftColOffset(), 0)
+        }
+        if (editor.visibility == View.VISIBLE) {
+            val editable = editor.text
+            val start = editor.selectionStart.coerceAtLeast(0).coerceAtMost(editable.length)
+            val end = editor.selectionEnd.coerceAtLeast(start).coerceAtMost(editable.length)
+            val needsSpace = start > 0 && !editable[start - 1].isWhitespace()
+            val insertStr = if (needsSpace) " $chip" else chip
+            editable.replace(start, end, insertStr)
+            editor.setSelection((start + insertStr.length).coerceAtMost(editable.length))
+        } else {
+            val key = store.keyFor(activeCol, activeRow)
+            val snap = store.getCellSnapshot(key)
+            val updatedText = if (snap.text.isBlank()) chip else "${snap.text.trimEnd()} $chip"
+            store.setCellSnapshot(
+                key,
+                snap.copy(
+                    text = updatedText,
+                    bold = snap.bold ?: store.activeBold,
+                    ink = snap.ink ?: store.activeInk
+                ),
+                pushUndo = true
+            )
+            layoutCache.remove(key)
+            updateSingleRowHeight(activeRow)
+            invalidate()
+            onStateChanged()
+        }
+    }
+
+    fun moveActiveCell(dCol: Int, dRow: Int) {
+        if (!hasActiveCell || store.readOnlyLock) return
+        commitPendingEdit()
+        var nextCol = activeCol
+        if (dCol != 0) {
+            nextCol = if (activeCol == PlannerStore.TIME_COL && dCol > 0) {
+                currentLeftColOffset()
+            } else if (activeCol == PlannerStore.TIME_COL && dCol < 0) {
+                PlannerStore.TIME_COL
+            } else {
+                (activeCol + dCol).coerceIn(PlannerStore.MIN_COL_OFFSET, PlannerStore.MAX_COL_OFFSET)
+            }
+        }
+        var nextRow = activeRow + dRow
+        if (nextRow < 0) nextRow = 0
+        if (nextRow >= store.rowCount) {
+            nextRow = store.addRow()
+            rebuildRowHeightsAndPrefix()
+        }
+        if (nextCol != PlannerStore.TIME_COL) {
+            val cW = colWidth().toDouble()
+            val viewCols = ((width - timeColWidth()).coerceAtLeast(1f) / cW)
+            if (nextCol < scrollXCol) {
+                scrollXCol = nextCol.toDouble()
+            } else if (nextCol + 1.0 > scrollXCol + viewCols) {
+                scrollXCol = nextCol + 1.0 - viewCols
+            }
+            clampScroll()
+        }
+        openCell(nextCol, nextRow)
+        onStateChanged()
+    }
+
+    fun openCellPublic(col: Int, row: Int) {
+        openCell(col, row)
+    }
+
     fun refreshAll(hideKeyboard: Boolean = false) {
+        refreshNowMinutesCache(force = true)
         if (hideKeyboard) {
             commitPendingEdit()
             hideEditor()
@@ -551,9 +736,11 @@ class PlannerGridView(
         if (activeRow >= store.rowCount) {
             activeRow = (store.rowCount - 1).coerceAtLeast(0)
             hasActiveCell = false
+            notifyActiveCell()
         }
         headerCache.clear()
         layoutCache.clear()
+        timeHintLayout = null
         rebuildRowHeightsAndPrefix()
         clampScroll()
         if (hasActiveCell && editor.visibility == View.VISIBLE && !store.readOnlyLock) {
@@ -591,24 +778,31 @@ class PlannerGridView(
             floor(scrollXCol + (x - tW) / colWidth().toDouble()).toInt()
                 .coerceIn(PlannerStore.MIN_COL_OFFSET, PlannerStore.MAX_COL_OFFSET)
         }
-        val contentY = scrollYPos + (y - hH)
+        val sTop = stickyTopY()
+        if (store.freezeFirstRow && y < sTop) {
+            return col to 0
+        }
+        val contentY = (y - sTop) + scrollYPos + pinnedOffset()
         val row = NativeEngine.findRowForYSafe(rowPrefixSum, store.rowCount, contentY)
         return col to row
     }
 
     private fun ensureActiveCellVisible() {
         if (!hasActiveCell) return
-        val hH = headerHeight()
+        if (store.freezeFirstRow && activeRow == 0) return
+        val sTop = stickyTopY()
+        val pOff = pinnedOffset()
         val rTop = rowTop(activeRow)
         val rBot = rTop + rowHeightAt(activeRow)
-        val visBot = scrollYPos + (height - hH)
+        val visTop = scrollYPos + pOff
+        val visBot = visTop + (height - sTop)
         if (rBot > visBot - dp(6f)) {
-            scrollYPos = rBot - (height - hH) + dp(12f)
+            scrollYPos = rBot - pOff - (height - sTop) + dp(12f)
             clampScroll()
             positionEditor()
             invalidate()
-        } else if (rTop < scrollYPos) {
-            scrollYPos = max(0f, rTop - dp(6f))
+        } else if (rTop < visTop) {
+            scrollYPos = max(0f, rTop - pOff - dp(6f))
             clampScroll()
             positionEditor()
             invalidate()
@@ -622,6 +816,7 @@ class PlannerGridView(
                     else NativeEngine.clampIndexSafe(col, PlannerStore.MIN_COL_OFFSET, PlannerStore.MAX_COL_OFFSET)
         activeRow = NativeEngine.clampIndexSafe(row, 0, store.rowCount - 1)
         hasActiveCell = true
+        notifyActiveCell()
 
         val key = store.keyFor(activeCol, activeRow)
         var snap = store.getCellSnapshot(key)
@@ -660,18 +855,23 @@ class PlannerGridView(
         invalidate()
     }
 
-    // GPU-only positioning using translationX / translationY — zero layout passes during scrolling!
+    // GPU-only positioning using translationX / translationY — zero layout thrash during scroll
     private fun positionEditor() {
         val tW = timeColWidth()
         val hH = headerHeight()
+        val sTop = stickyTopY()
         val cW = colWidth()
-        val rTop = rowTop(activeRow) - scrollYPos + hH
+        val isPinnedRow = store.freezeFirstRow && activeRow == 0
+        val minTop = if (isPinnedRow) hH else sTop
+        val maxBot = if (isPinnedRow) sTop else height.toFloat()
+
+        val rTop = rowScreenTop(activeRow)
         val rH = rowHeightAt(activeRow)
         val left = if (activeCol == PlannerStore.TIME_COL) 0f
                    else (tW + ((activeCol - scrollXCol) * cW).toFloat())
         val w = if (activeCol == PlannerStore.TIME_COL) tW else cW
 
-        val completelyOut = (rTop + rH <= hH) || (rTop >= height) ||
+        val completelyOut = (rTop + rH <= minTop) || (rTop >= maxBot) ||
             (activeCol != PlannerStore.TIME_COL && (left + w <= tW)) || (left >= width)
         if (completelyOut) {
             editor.visibility = View.GONE
@@ -695,9 +895,9 @@ class PlannerGridView(
 
         val minLeft = if (activeCol == PlannerStore.TIME_COL) 0f else tW
         val clipL = (minLeft - left).toInt().coerceAtLeast(0)
-        val clipT = (hH - rTop).toInt().coerceAtLeast(0)
+        val clipT = (minTop - rTop).toInt().coerceAtLeast(0)
         val clipR = (width - left).toInt().coerceAtMost(targetW)
-        val clipB = (height - rTop).toInt().coerceAtMost(targetH)
+        val clipB = (maxBot - rTop).toInt().coerceAtMost(targetH)
         editor.clipBounds = if (clipL > 0 || clipT > 0 || clipR < targetW || clipB < targetH) {
             Rect(clipL, clipT, clipR, clipB)
         } else {
@@ -706,14 +906,43 @@ class PlannerGridView(
     }
 
     private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-        override fun onScale(detector: ScaleGestureDetector): Boolean {
+        override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
             stopFling()
-            applyZoomAnchored(store.zoomScale * detector.scaleFactor, detector.focusX, detector.focusY)
+            wasEditorOpenBeforePinch = (editor.visibility == View.VISIBLE)
+            if (wasEditorOpenBeforePinch) {
+                commitPendingEdit()
+                editor.visibility = View.GONE
+            }
+            isPinching = true
+            pinchFactor = 1f
+            pinchFocusX = detector.focusX
+            pinchFocusY = detector.focusY
+            return true
+        }
+
+        override fun onScale(detector: ScaleGestureDetector): Boolean {
+            pinchFocusX = detector.focusX
+            pinchFocusY = detector.focusY
+            val candidate = store.zoomScale * pinchFactor * detector.scaleFactor
+            val clamped = NativeEngine.clampZoomSafe(candidate)
+            pinchFactor = clamped / store.zoomScale
+            invalidate()
             return true
         }
 
         override fun onScaleEnd(detector: ScaleGestureDetector) {
+            val targetZoom = NativeEngine.clampZoomSafe(store.zoomScale * pinchFactor)
+            val fx = pinchFocusX
+            val fy = pinchFocusY
+            isPinching = false
+            pinchFactor = 1f
             lastScaleEndTime = SystemClock.uptimeMillis()
+            applyZoomAnchored(targetZoom, fx, fy)
+            if (wasEditorOpenBeforePinch && hasActiveCell && !store.readOnlyLock) {
+                wasEditorOpenBeforePinch = false
+                positionEditor()
+            }
+            store.markDirty()
             onStateChanged()
         }
     })
@@ -728,6 +957,7 @@ class PlannerGridView(
                 activeCol = hit.first
                 activeRow = hit.second
                 hasActiveCell = true
+                notifyActiveCell()
                 invalidate()
                 return true
             }
@@ -737,6 +967,7 @@ class PlannerGridView(
                 activeCol = hit.first
                 activeRow = hit.second
                 hasActiveCell = true
+                notifyActiveCell()
                 val key = store.keyFor(hit.first, hit.second)
                 val snap = store.getCellSnapshot(key).copy(bg = store.activeBoxColor)
                 store.setCellSnapshot(key, snap, pushUndo = true)
@@ -757,7 +988,7 @@ class PlannerGridView(
         }
 
         override fun onLongPress(e: MotionEvent) {
-            if (scaleDetector.isInProgress || isDragging) return
+            if (scaleDetector.isInProgress || isDragging || isPinching) return
             performHapticFeedback(HapticFeedbackConstants.LONG_PRESS)
             val tW = timeColWidth()
             val hH = headerHeight()
@@ -776,6 +1007,7 @@ class PlannerGridView(
             activeCol = hit.first
             activeRow = hit.second
             hasActiveCell = true
+            notifyActiveCell()
             hideEditor()
             invalidate()
             onCellLongPress(hit.first, hit.second)
@@ -783,7 +1015,7 @@ class PlannerGridView(
     })
 
     override fun onInterceptTouchEvent(ev: MotionEvent): Boolean {
-        return ev.pointerCount >= 2 || scaleDetector.isInProgress
+        return ev.pointerCount >= 2 || scaleDetector.isInProgress || isPinching
     }
 
     override fun onTouchEvent(event: MotionEvent): Boolean {
@@ -803,7 +1035,7 @@ class PlannerGridView(
             return true
         }
 
-        if (event.pointerCount >= 2 || scaleDetector.isInProgress) {
+        if (event.pointerCount >= 2 || scaleDetector.isInProgress || isPinching) {
             isDragging = true
             return true
         }
@@ -831,8 +1063,17 @@ class PlannerGridView(
                     var dy = event.y - lastY
                     if (axisLock == 1) dy = 0f
                     if (axisLock == 2) dx = 0f
+
+                    val maxY = maxScrollY()
+                    val desiredY = scrollYPos - dy
+                    if (desiredY < 0f && dy > 0f && height > 0) {
+                        topEdge.onPull(dy / height.toFloat(), event.x / width.coerceAtLeast(1))
+                    } else if (desiredY > maxY && dy < 0f && height > 0) {
+                        bottomEdge.onPull((-dy) / height.toFloat(), 1f - (event.x / width.coerceAtLeast(1)))
+                    }
+
                     scrollXCol -= dx / colWidth().toDouble()
-                    scrollYPos -= dy
+                    scrollYPos = desiredY
                     clampScroll()
                     markScrollActive()
                     if (hasActiveCell && editor.visibility == View.VISIBLE) positionEditor()
@@ -843,6 +1084,8 @@ class PlannerGridView(
             }
 
             MotionEvent.ACTION_UP -> {
+                topEdge.onRelease()
+                bottomEdge.onRelease()
                 if (isDragging && SystemClock.uptimeMillis() - lastScaleEndTime > 120L) {
                     velocityTracker?.computeCurrentVelocity(1000)
                     var vx = velocityTracker?.xVelocity ?: 0f
@@ -852,6 +1095,7 @@ class PlannerGridView(
                     if (hypot(vx.toDouble(), vy.toDouble()) > 160.0) {
                         flingAnchorCol = scrollXCol
                         flingAnchorY = scrollYPos
+                        prevFlingY = 0
                         isAnimatingScroll = true
                         scroller.fling(
                             0, 0,
@@ -867,9 +1111,12 @@ class PlannerGridView(
                 isDragging = false
                 axisLock = 0
                 stoppedFlingOnDown = false
+                if (!topEdge.isFinished || !bottomEdge.isFinished) postInvalidateOnAnimation()
             }
 
             MotionEvent.ACTION_CANCEL -> {
+                topEdge.onRelease()
+                bottomEdge.onRelease()
                 velocityTracker?.clear()
                 isDragging = false
                 axisLock = 0
@@ -879,53 +1126,32 @@ class PlannerGridView(
         return true
     }
 
-    private fun parseTimeMinutes(text: String?): Int? {
-        if (text.isNullOrBlank()) return null
-        val m = timeRegex.find(text) ?: return null
-        var hour = m.groupValues[1].toIntOrNull() ?: return null
-        val minStr = m.groupValues[2]
-        val ampm = m.groupValues[3].lowercase()
-        val hasColon = minStr.isNotEmpty()
-        val hasAmPm = ampm.isNotEmpty()
-        if (!hasColon && !hasAmPm) return null
-        val min = if (hasColon) (minStr.toIntOrNull() ?: return null) else 0
-        if (min !in 0..59) return null
-        if (hasAmPm) {
-            if (hour !in 1..12) return null
-            if (ampm == "am") {
-                if (hour == 12) hour = 0
-            } else {
-                if (hour != 12) hour += 12
-            }
-        } else {
-            if (hour !in 0..23) return null
-        }
-        var total = hour * 60 + min
-        if (store.dayCutoffHour > 0 && total < store.dayCutoffHour * 60) {
-            total += 1440
-        }
-        return total
-    }
-
-    private fun currentMinutesAdjusted(): Int {
-        val cal = Calendar.getInstance()
-        var total = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
-        if (store.dayCutoffHour > 0 && total < store.dayCutoffHour * 60) {
-            total += 1440
-        }
-        return total
-    }
-
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
+        val previewActive = isPinching && abs(pinchFactor - 1f) > 0.002f
+        if (previewActive) {
+            canvas.save()
+            canvas.scale(pinchFactor, pinchFactor, pinchFocusX, pinchFocusY)
+        }
+        drawGridInternal(canvas)
+        if (previewActive) {
+            canvas.restore()
+        }
+    }
+
+    private fun drawGridInternal(canvas: Canvas) {
+        refreshNowMinutesCache(force = false)
         val tW = timeColWidth()
         val hH = headerHeight()
+        val pOff = pinnedOffset()
+        val sTop = hH + pOff
         val cW = colWidth()
         val viewW = width.toFloat()
         val bodyBottom = height.toFloat()
 
         borderPaint.strokeWidth = max(2f, dp(1.2f))
         monthDividerPaint.strokeWidth = max(4f, dp(2.6f))
+        pinDividerPaint.strokeWidth = max(4f, dp(2.5f))
         activeBorderPaint.strokeWidth = max(4f, dp(2.3f))
         matchPaint.strokeWidth = max(4f, dp(2.4f))
         activeMatchPaint.strokeWidth = max(5f, dp(3.2f))
@@ -937,46 +1163,49 @@ class PlannerGridView(
         val lastCol = (firstCol + visibleCols).coerceAtMost(PlannerStore.MAX_COL_OFFSET)
         val visColCount = (lastCol - firstCol + 1).coerceAtLeast(0)
 
-        // Precompute visible column metadata once per frame (eliminates nested date formatting)
         if (visColEpoch.size < visColCount) {
             val cap = max(visColCount, visColEpoch.size * 2)
             visColEpoch = IntArray(cap)
-            visColPrefix = Array(cap) { "" }
             visColHeaders = arrayOfNulls(cap)
         }
         for (i in 0 until visColCount) {
             val ed = store.todayEpochDay + firstCol + i
             visColEpoch[i] = ed
-            visColPrefix[i] = store.getDateKeyCached(ed) + "_"
             visColHeaders[i] = getHeaderInfo(ed)
         }
 
-        val firstRow = NativeEngine.findRowForYSafe(rowPrefixSum, store.rowCount, scrollYPos)
-        val drawStartY = hH - (scrollYPos - rowTop(firstRow))
-        val activeMatchKey = store.currentMatch()?.key
+        val startRowMin = if (store.freezeFirstRow && store.rowCount >= 1) 1 else 0
+        val scrollStartContentY = scrollYPos + pOff
+        val firstRow = if (startRowMin >= store.rowCount) store.rowCount
+                       else NativeEngine.findRowForYSafe(rowPrefixSum, store.rowCount, scrollStartContentY)
+                           .coerceAtLeast(startRowMin)
+        val drawStartY = sTop - (scrollStartContentY - rowTop(firstRow))
+
+        val activeMatchKey = store.currentMatch()?.packedKey ?: 0L
+        val hasActiveMatch = store.currentMatch() != null
         val hasSearch = store.searchQuery.isNotEmpty()
         var gridBottomY = drawStartY
         var visRowCount = 0
 
-        // 1. Date Body Cell Backgrounds, Text, Highlights (clipped right of Time col)
+        // 1. Scrollable Date Body Cells (clipped right of Time col and below pinned row)
         canvas.save()
-        canvas.clipRect(tW, hH, viewW, bodyBottom)
+        canvas.clipRect(tW, sTop, viewW, bodyBottom)
         var curY = drawStartY
-        var selectedRectLeft = -1f; var selectedRectTop = -1f; var selectedRectRight = -1f; var selectedRectBot = -1f
+        var selL = -1f; var selT = -1f; var selR = -1f; var selB = -1f
         var todayColLeft = -1f
 
         for (r in firstRow until store.rowCount) {
             val rh = rowHeightAt(r)
             if (curY > bodyBottom) break
             visRowCount++
-            val rowStr = r.toString()
 
             for (i in 0 until visColCount) {
                 val c = firstCol + i
+                val ed = visColEpoch[i]
                 val left = tW + i * cW - subOffsetPx
                 val right = left + cW
                 if (c == 0) todayColLeft = left
-                val key = visColPrefix[i] + rowStr
+                val key = PlannerStore.packKey(ed, r)
 
                 val bg = store.cellBg[key]
                 if (bg != null && bg != Color.WHITE) {
@@ -987,21 +1216,20 @@ class PlannerGridView(
                 val isSelected = hasActiveCell && activeCol == c && activeRow == r
                 val isEditing = isSelected && editor.visibility == View.VISIBLE
                 if (isSelected) {
-                    selectedRectLeft = left; selectedRectTop = curY
-                    selectedRectRight = right; selectedRectBot = curY + rh
+                    selL = left; selT = curY; selR = right; selB = curY + rh
                 }
 
                 val txt = store.cellText[key]
                 if (!isEditing && !txt.isNullOrEmpty()) {
                     drawCachedCellText(
-                        canvas, key, txt, left, curY, cW, rh, false,
+                        canvas, key, false, txt, left, curY, cW, rh, false,
                         store.cellInk[key] ?: PlannerStore.COLOR_DEFAULT_INK,
                         store.cellBold[key] == true, hasSearch
                     )
                 }
 
                 if (hasSearch && store.searchMatchKeys.contains(key)) {
-                    val p = if (key == activeMatchKey) activeMatchPaint else matchPaint
+                    val p = if (hasActiveMatch && key == activeMatchKey) activeMatchPaint else matchPaint
                     canvas.drawRect(left + 2f, curY + 2f, right - 2f, curY + rh - 2f, p)
                 }
             }
@@ -1009,13 +1237,13 @@ class PlannerGridView(
         }
         gridBottomY = curY.coerceAtMost(bodyBottom)
 
-        // Single-pass batched gridlines (drastically faster than per-cell drawRect!)
+        // Single-pass batched gridlines
         val linesNeeded = (visColCount + 1 + visRowCount + 1) * 4
         if (gridLinesBuf.size < linesNeeded) gridLinesBuf = FloatArray(linesNeeded * 2)
         var li = 0
         for (i in 0..visColCount) {
             val x = tW + i * cW - subOffsetPx
-            gridLinesBuf[li++] = x; gridLinesBuf[li++] = hH
+            gridLinesBuf[li++] = x; gridLinesBuf[li++] = sTop
             gridLinesBuf[li++] = x; gridLinesBuf[li++] = gridBottomY
         }
         var ly = drawStartY
@@ -1032,34 +1260,31 @@ class PlannerGridView(
         for (i in 0 until visColCount) {
             if (visColHeaders[i]?.day == 1) {
                 val x = tW + i * cW - subOffsetPx
-                canvas.drawLine(x, hH, x, gridBottomY, monthDividerPaint)
+                canvas.drawLine(x, sTop, x, gridBottomY, monthDividerPaint)
             }
         }
 
-        // Live current-time indicator inside Today's column (if Time column uses clock formats)
+        // Live current-time indicator (zero regex / Calendar alloc per frame!)
         if (todayColLeft >= tW - cW && todayColLeft <= viewW) {
-            val nowMins = currentMinutesAdjusted()
             var lineY = -1f
             var yScan = drawStartY
             for (r in firstRow until store.rowCount) {
                 val rh = rowHeightAt(r)
                 if (yScan > bodyBottom) break
-                val t1 = parseTimeMinutes(store.cellText["t_$r"])
+                val t1 = store.getTimeMinutes(r)
                 if (t1 != null) {
-                    val t2 = if (r + 1 < store.rowCount) parseTimeMinutes(store.cellText["t_${r + 1}"]) else null
-                    if (t2 != null && t2 > t1 && nowMins in t1..t2) {
-                        val frac = (nowMins - t1).toFloat() / (t2 - t1).toFloat()
-                        lineY = yScan + frac * rh
+                    val t2 = if (r + 1 < store.rowCount) store.getTimeMinutes(r + 1) else null
+                    if (t2 != null && t2 > t1 && cachedNowMins in t1..t2) {
+                        lineY = yScan + ((cachedNowMins - t1).toFloat() / (t2 - t1).toFloat()) * rh
                         break
-                    } else if (t2 == null && nowMins in t1 until (t1 + 60)) {
-                        val frac = (nowMins - t1).toFloat() / 60f
-                        lineY = yScan + frac * rh
+                    } else if (t2 == null && cachedNowMins in t1 until (t1 + 60)) {
+                        lineY = yScan + ((cachedNowMins - t1).toFloat() / 60f) * rh
                         break
                     }
                 }
                 yScan += rh
             }
-            if (lineY in hH..bodyBottom) {
+            if (lineY in sTop..bodyBottom) {
                 val xStart = max(tW, todayColLeft)
                 val xEnd = (todayColLeft + cW).coerceAtMost(viewW)
                 if (xEnd > xStart) {
@@ -1069,19 +1294,19 @@ class PlannerGridView(
             }
         }
 
-        if (selectedRectRight > selectedRectLeft) {
-            canvas.drawRect(selectedRectLeft + 1f, selectedRectTop + 1f, selectedRectRight - 1f, selectedRectBot - 1f, activeBorderPaint)
+        if (selR > selL) {
+            canvas.drawRect(selL + 1f, selT + 1f, selR - 1f, selB - 1f, activeBorderPaint)
         }
         canvas.restore()
 
-        // 2. Sticky Time Column ON TOP
+        // 2. Sticky Time Column for scrollable rows
         canvas.save()
-        canvas.clipRect(0f, hH, tW, bodyBottom)
+        canvas.clipRect(0f, sTop, tW, bodyBottom)
         curY = drawStartY
         for (r in firstRow until store.rowCount) {
             val rh = rowHeightAt(r)
             if (curY > bodyBottom) break
-            val tKey = "t_$r"
+            val tKey = PlannerStore.packKey(PlannerStore.TIME_COL, r)
             val isSelected = hasActiveCell && activeCol == PlannerStore.TIME_COL && activeRow == r
             val isEditing = isSelected && editor.visibility == View.VISIBLE
 
@@ -1091,23 +1316,76 @@ class PlannerGridView(
 
             if (!isEditing) {
                 val raw = store.cellText[tKey]
-                val tTxt = if (raw.isNullOrEmpty()) "Time..." else raw
-                val ink = if (raw.isNullOrEmpty()) Color.parseColor("#666666")
+                val isHint = raw.isNullOrEmpty()
+                val tTxt = if (isHint) "Time..." else raw!!
+                val ink = if (isHint) Color.parseColor("#666666")
                           else (store.cellInk[tKey] ?: PlannerStore.COLOR_DEFAULT_INK)
-                drawCachedCellText(canvas, tKey, tTxt, 0f, curY, tW, rh, true, ink, store.cellBold[tKey] == true, hasSearch)
+                drawCachedCellText(canvas, tKey, isHint, tTxt, 0f, curY, tW, rh, true, ink, store.cellBold[tKey] == true, hasSearch)
             }
             if (hasSearch && store.searchMatchKeys.contains(tKey)) {
-                val p = if (tKey == activeMatchKey) activeMatchPaint else matchPaint
+                val p = if (hasActiveMatch && tKey == activeMatchKey) activeMatchPaint else matchPaint
                 canvas.drawRect(2f, curY + 2f, tW - 2f, curY + rh - 2f, p)
             }
             curY += rh
         }
         canvas.restore()
 
-        // 3. Sticky Date Headers (auto-compact label when zoomed out narrow)
+        // 3. Pinned Row 1 (if freezeFirstRow enabled)
+        if (store.freezeFirstRow && store.rowCount >= 1) {
+            val r0H = rowHeightAt(0)
+            canvas.save()
+            canvas.clipRect(tW, hH, viewW, sTop)
+            for (i in 0 until visColCount) {
+                val c = firstCol + i
+                val ed = visColEpoch[i]
+                val left = tW + i * cW - subOffsetPx
+                val right = left + cW
+                val key = PlannerStore.packKey(ed, 0)
+                val isSelected = hasActiveCell && activeCol == c && activeRow == 0
+                val isEditing = isSelected && editor.visibility == View.VISIBLE
+
+                bgPaint.color = store.cellBg[key] ?: Color.parseColor("#F8FAFC")
+                canvas.drawRect(left, hH, right, sTop, bgPaint)
+                canvas.drawRect(left, hH, right, sTop, if (isSelected) activeBorderPaint else borderPaint)
+                if (visColHeaders[i]?.day == 1) {
+                    canvas.drawLine(left, hH, left, sTop, monthDividerPaint)
+                }
+                val txt = store.cellText[key]
+                if (!isEditing && !txt.isNullOrEmpty()) {
+                    drawCachedCellText(
+                        canvas, key, false, txt, left, hH, cW, r0H, false,
+                        store.cellInk[key] ?: PlannerStore.COLOR_DEFAULT_INK,
+                        store.cellBold[key] == true, hasSearch
+                    )
+                }
+                if (hasSearch && store.searchMatchKeys.contains(key)) {
+                    val p = if (hasActiveMatch && key == activeMatchKey) activeMatchPaint else matchPaint
+                    canvas.drawRect(left + 2f, hH + 2f, right - 2f, sTop - 2f, p)
+                }
+            }
+            canvas.restore()
+
+            val t0Key = PlannerStore.packKey(PlannerStore.TIME_COL, 0)
+            val isT0Sel = hasActiveCell && activeCol == PlannerStore.TIME_COL && activeRow == 0
+            val isT0Edit = isT0Sel && editor.visibility == View.VISIBLE
+            bgPaint.color = store.cellBg[t0Key] ?: Color.parseColor("#E9D5FF")
+            canvas.drawRect(0f, hH, tW, sTop, bgPaint)
+            canvas.drawRect(0f, hH, tW, sTop, if (isT0Sel) activeBorderPaint else borderPaint)
+            if (!isT0Edit) {
+                val raw = store.cellText[t0Key]
+                val isHint = raw.isNullOrEmpty()
+                val tTxt = if (isHint) "Goal/Pin" else raw!!
+                val ink = if (isHint) Color.parseColor("#4C1D95")
+                          else (store.cellInk[t0Key] ?: PlannerStore.COLOR_DEFAULT_INK)
+                drawCachedCellText(canvas, t0Key, isHint, tTxt, 0f, hH, tW, r0H, true, ink, store.cellBold[t0Key] == true, hasSearch)
+            }
+            canvas.drawLine(0f, sTop, viewW, sTop, pinDividerPaint)
+        }
+
+        // 4. Sticky Date Headers + Daily Completion Counter + Auto Hours Sum
         val useShort = cW < dp(88f)
         headerPaint.textSize = if (useShort) dp(10f) else dp(11f)
-        statPaint.textSize = dp(9.2f)
+        statPaint.textSize = if (cW < dp(96f)) dp(8.4f) else dp(9.0f)
         canvas.save()
         canvas.clipRect(tW, 0f, viewW, hH)
         for (i in 0 until visColCount) {
@@ -1129,42 +1407,69 @@ class PlannerGridView(
             canvas.drawRect(left, 0f, right, hH, borderPaint)
             if (info.day == 1) canvas.drawLine(left, 0f, left, hH, monthDividerPaint)
 
+            canvas.save()
+            canvas.clipRect(left + 2f, 0f, right - 2f, hH)
             val dateText = if (useShort) info.line2Short else info.line2
             val stats = store.getColStats(ed)
             if (stats != null && stats[0] > 0) {
                 canvas.drawText(info.dayOfWeek, midX, hH * 0.30f, headerPaint)
-                canvas.drawText(dateText, midX, hH * 0.60f, headerPaint)
+                canvas.drawText(dateText, midX, hH * 0.59f, headerPaint)
                 val total = stats[0]
                 val green = stats[1]
+                val totalMins = stats[2]
+                val greenMins = stats[3]
+                val statText = when {
+                    totalMins <= 0 -> "$green/$total"
+                    cW < dp(80f) -> "$green/$total"
+                    cW < dp(104f) -> "$green/$total ${PlannerStore.formatHoursShort(totalMins)}"
+                    greenMins > 0 -> "$green/$total · ${PlannerStore.formatHoursShort(greenMins)}/${PlannerStore.formatHoursShort(totalMins)}"
+                    else -> "$green/$total · ${PlannerStore.formatHoursShort(totalMins)}"
+                }
                 statPaint.color = if (green == total) Color.parseColor("#14532D") else Color.parseColor("#334155")
-                canvas.drawText("$green/$total", midX, hH * 0.88f, statPaint)
+                canvas.drawText(statText, midX, hH * 0.88f, statPaint)
             } else {
                 canvas.drawText(info.dayOfWeek, midX, hH * 0.42f, headerPaint)
                 canvas.drawText(dateText, midX, hH * 0.78f, headerPaint)
             }
+            canvas.restore()
         }
         canvas.restore()
 
-        // 4. Sticky Top-Left Time Header
+        // 5. Sticky Top-Left Time Header
         bgPaint.color = Color.parseColor("#E9B9FF")
         canvas.drawRect(0f, 0f, tW, hH, bgPaint)
         canvas.drawRect(0f, 0f, tW, hH, borderPaint)
         headerPaint.textSize = dp(11f)
         canvas.drawText("Time", tW * 0.5f, hH * 0.58f, headerPaint)
 
-        // 5. Auto-fading Scrollbar Indicator
+        // 6. Vertical Overscroll EdgeEffects
+        if (!topEdge.isFinished) {
+            val sc = canvas.save()
+            canvas.translate(0f, sTop)
+            if (topEdge.draw(canvas)) postInvalidateOnAnimation()
+            canvas.restoreToCount(sc)
+        }
+        if (!bottomEdge.isFinished) {
+            val sc = canvas.save()
+            canvas.translate(viewW, bodyBottom)
+            canvas.rotate(180f)
+            if (bottomEdge.draw(canvas)) postInvalidateOnAnimation()
+            canvas.restoreToCount(sc)
+        }
+
+        // 7. Auto-fading Scrollbar Indicator
         val nowMs = SystemClock.uptimeMillis()
         val elapsed = nowMs - lastScrollTimeMs
         if (isDragging || isAnimatingScroll || elapsed < 900L) {
             val alpha = if (isDragging || isAnimatingScroll || elapsed < 500L) 125
                         else ((900L - elapsed) * 125 / 400L).toInt().coerceIn(0, 125)
             scrollbarPaint.alpha = alpha
-            val totalH = totalRowsHeight()
-            val visH = bodyBottom - hH
-            if (totalH > visH + 4f && visH > dp(40f)) {
-                val thumbH = max(dp(26f), (visH / totalH) * visH)
-                val maxScroll = max(1f, totalH - visH)
-                val thumbTop = hH + (scrollYPos / maxScroll) * (visH - thumbH)
+            val totalScrollH = (totalRowsHeight() - pOff).coerceAtLeast(0f)
+            val visH = bodyBottom - sTop
+            if (totalScrollH > visH + 4f && visH > dp(40f)) {
+                val thumbH = max(dp(26f), (visH / totalScrollH) * visH)
+                val maxS = max(1f, totalScrollH - visH)
+                val thumbTop = sTop + (scrollYPos / maxS) * (visH - thumbH)
                 val wBar = dp(3.5f)
                 scrollbarRect.set(viewW - wBar - dp(2f), thumbTop, viewW - dp(2f), thumbTop + thumbH)
                 canvas.drawRoundRect(scrollbarRect, wBar, wBar, scrollbarPaint)
@@ -1177,7 +1482,8 @@ class PlannerGridView(
 
     private fun drawCachedCellText(
         canvas: Canvas,
-        cacheKey: String,
+        cacheKey: Long,
+        isHint: Boolean,
         text: String,
         left: Float,
         top: Float,
@@ -1190,31 +1496,38 @@ class PlannerGridView(
     ) {
         val pad = dp(5f)
         val align = if (isTime) Layout.Alignment.ALIGN_CENTER else Layout.Alignment.ALIGN_NORMAL
-        val isHint = isTime && text == "Time..."
-        val keyForCache = if (isHint) "__TIME_HINT__" else cacheKey
-        val layout = getOrBuildLayout(keyForCache, text, (w - pad * 2f).toInt(), bold, align)
+        val cached = getOrBuildLayout(cacheKey, isHint, text, (w - pad * 2f).toInt(), bold, align)
+        val layout = cached.layout
         textPaint.color = ink
         canvas.save()
         canvas.clipRect(left + 1f, top + 1f, left + w - 1f, top + h - 1f)
         val yOffset = if (isTime && layout.height < h) (h - layout.height) * 0.5f else pad
         canvas.translate(left + pad, top + yOffset)
 
-        // Exact matching word yellow highlight (works for English & Hindi Unicode)
+        // Cached exact search word highlight Path (built once per query per cell!)
         if (hasSearch && !isHint && store.searchMatchKeys.contains(cacheKey)) {
             val q = store.searchQuery
-            val maxLen = layout.text.length
-            var from = 0
-            while (from < text.length && from < maxLen) {
-                val idx = text.indexOf(q, from, ignoreCase = true)
-                if (idx < 0) break
-                val end = (idx + q.length).coerceAtMost(maxLen)
-                if (end > idx) {
-                    highlightPath.reset()
-                    layout.getSelectionPath(idx, end, highlightPath)
-                    canvas.drawPath(highlightPath, searchWordPaint)
+            if (cached.cachedQuery != q) {
+                cached.cachedQuery = q
+                val maxLen = layout.text.length
+                var combined: Path? = null
+                var tmp: Path? = null
+                var from = 0
+                while (from < text.length && from < maxLen) {
+                    val idx = text.indexOf(q, from, ignoreCase = true)
+                    if (idx < 0) break
+                    val end = (idx + q.length).coerceAtMost(maxLen)
+                    if (end > idx) {
+                        if (combined == null) combined = Path()
+                        if (tmp == null) tmp = Path() else tmp.reset()
+                        layout.getSelectionPath(idx, end, tmp)
+                        combined.addPath(tmp)
+                    }
+                    from = (idx + q.length).coerceAtLeast(idx + 1)
                 }
-                from = (idx + q.length).coerceAtLeast(idx + 1)
+                cached.cachedHighlightPath = combined
             }
+            cached.cachedHighlightPath?.let { canvas.drawPath(it, searchWordPaint) }
         }
 
         layout.draw(canvas)
@@ -1225,11 +1538,10 @@ class PlannerGridView(
     fun renderWeekBitmap(startColOffset: Int): Bitmap? {
         return try {
             val days = 7
-            val densityScale = 1.0f
-            val tW = dp(78f) * densityScale
-            val cW = dp(136f) * densityScale
-            val hH = dp(48f) * densityScale
-            val baseRH = dp(52f) * densityScale
+            val tW = dp(78f)
+            val cW = dp(136f)
+            val hH = dp(48f)
+            val baseRH = dp(52f)
             val pad = dp(5f)
             val exportPaint = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
                 typeface = Typeface.MONOSPACE
@@ -1259,8 +1571,7 @@ class PlannerGridView(
             val bmp = Bitmap.createBitmap(totalW, cappedH, Bitmap.Config.ARGB_8888)
             val canvas = Canvas(bmp)
             canvas.drawColor(Color.WHITE)
-            val scaleY = if (totalH > 4096f) 4096f / totalH else 1f
-            canvas.scale(1f, scaleY)
+            if (totalH > 4096f) canvas.scale(1f, 4096f / totalH)
 
             val bPaint = Paint().apply { style = Paint.Style.FILL }
             val sPaint = Paint().apply { style = Paint.Style.STROKE; color = Color.parseColor("#333333"); strokeWidth = 2f }
@@ -1269,7 +1580,6 @@ class PlannerGridView(
                 textAlign = Paint.Align.CENTER; textSize = dp(11f)
             }
 
-            // Header
             bPaint.color = Color.parseColor("#E9B9FF")
             canvas.drawRect(0f, 0f, tW, hH, bPaint)
             canvas.drawRect(0f, 0f, tW, hH, sPaint)
@@ -1289,7 +1599,6 @@ class PlannerGridView(
             var y = hH
             for (r in 0 until store.rowCount) {
                 val rh = expRowH[r]
-                // Time col
                 val tKey = store.keyFor(PlannerStore.TIME_COL, r)
                 bPaint.color = store.cellBg[tKey] ?: Color.parseColor("#F3D8FF")
                 canvas.drawRect(0f, y, tW, y + rh, bPaint)
@@ -1305,7 +1614,6 @@ class PlannerGridView(
                     lay.draw(canvas)
                     canvas.restore()
                 }
-
                 for (d in 0 until days) {
                     val left = tW + d * cW
                     val key = store.keyFor(startColOffset + d, r)
