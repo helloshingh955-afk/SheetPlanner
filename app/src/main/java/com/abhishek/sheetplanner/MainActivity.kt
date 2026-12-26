@@ -1,6 +1,10 @@
 package com.abhishek.sheetplanner
 
 import android.app.Activity
+import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -17,6 +21,7 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.TextView
+import android.widget.Toast
 
 class MainActivity : Activity() {
 
@@ -32,6 +37,9 @@ class MainActivity : Activity() {
         val d = store.save(false)
         backupTv.text = "Backup: $d"
     }
+    private val searchTask = Runnable {
+        gridView.scrollToFirstSearchMatch()
+    }
 
     private val inks = intArrayOf(
         Color.parseColor("#111111"),
@@ -44,10 +52,12 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         store = PlannerStore(this)
-        gridView = PlannerGridView(this, store) {
-            handler.removeCallbacks(saveTask)
-            handler.postDelayed(saveTask, 280)
-        }
+        gridView = PlannerGridView(
+            context = this,
+            store = store,
+            onStateChanged = { scheduleSave() },
+            onCellLongPress = { col, row -> showCellMenu(col, row) }
+        )
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -68,6 +78,78 @@ class MainActivity : Activity() {
         gridView.hideEditor()
         val d = store.save(true)
         backupTv.text = "Backup: $d"
+    }
+
+    private fun scheduleSave() {
+        handler.removeCallbacks(saveTask)
+        handler.postDelayed(saveTask, 280)
+    }
+
+    private fun showCellMenu(col: Int, row: Int) {
+        val key = store.keyFor(col, row)
+        val options = if (col < 0) {
+            arrayOf("Copy Cell", "Paste Cell", "Clear Cell", "Delete Row")
+        } else {
+            arrayOf("Copy Cell", "Paste Cell", "Clear Cell")
+        }
+
+        AlertDialog.Builder(this)
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> {
+                        val txt = store.cellText[key] ?: ""
+                        store.copiedCell = CellSnapshot(
+                            text = txt,
+                            bg = store.cellBg[key],
+                            ink = store.cellInk[key],
+                            bold = store.cellBold[key]
+                        )
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        cm?.setPrimaryClip(ClipData.newPlainText("SheetCell", txt))
+                        Toast.makeText(this, "Copied", Toast.LENGTH_SHORT).show()
+                    }
+                    1 -> {
+                        val snap = store.copiedCell
+                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                        val clipTxt = cm?.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString()
+                        if (snap != null) {
+                            store.pushUndo()
+                            store.cellText[key] = snap.text
+                            if (snap.bg != null) store.cellBg[key] = snap.bg else store.cellBg.remove(key)
+                            if (snap.ink != null) store.cellInk[key] = snap.ink else store.cellInk.remove(key)
+                            if (snap.bold != null) store.cellBold[key] = snap.bold else store.cellBold.remove(key)
+                            gridView.refreshAll(true)
+                            scheduleSave()
+                        } else if (!clipTxt.isNullOrEmpty()) {
+                            store.pushUndo()
+                            store.cellText[key] = clipTxt
+                            gridView.refreshAll(true)
+                            scheduleSave()
+                        } else {
+                            Toast.makeText(this, "Clipboard khali hai", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    2 -> {
+                        store.pushUndo()
+                        store.cellText.remove(key)
+                        store.cellBg.remove(key)
+                        store.cellInk.remove(key)
+                        store.cellBold.remove(key)
+                        gridView.refreshAll(true)
+                        scheduleSave()
+                    }
+                    3 -> {
+                        if (store.deleteRow(row)) {
+                            gridView.refreshAll(true)
+                            scheduleSave()
+                            Toast.makeText(this, "Row deleted (Undo available)", Toast.LENGTH_SHORT).show()
+                        } else {
+                            Toast.makeText(this, "Kam se kam 1 row zaroori hai", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                }
+            }
+            .show()
     }
 
     private fun dp(v: Float): Int =
@@ -115,7 +197,8 @@ class MainActivity : Activity() {
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
                 override fun afterTextChanged(s: Editable?) {
                     store.searchQuery = s?.toString()?.trim() ?: ""
-                    gridView.invalidate()
+                    handler.removeCallbacks(searchTask)
+                    handler.postDelayed(searchTask, 220)
                 }
             })
         }
@@ -129,10 +212,7 @@ class MainActivity : Activity() {
             background = shape(Color.WHITE, Color.parseColor("#444444"), 3)
             minWidth = 0; minimumWidth = 0; minHeight = dp(34f); minimumHeight = dp(34f)
             setPadding(0, 0, 0, 0)
-            setOnClickListener {
-                gridView.zoomByDelta(delta)
-                gridView.refreshStyle()
-            }
+            setOnClickListener { gridView.zoomByDelta(delta) }
         }
         addView(zoomBtn("-", -0.2f), LinearLayout.LayoutParams(dp(28f), dp(34f)).apply { rightMargin = dp(2f) })
         addView(zoomBtn("+", 0.2f), LinearLayout.LayoutParams(dp(28f), dp(34f)).apply { rightMargin = dp(4f) })
@@ -147,7 +227,8 @@ class MainActivity : Activity() {
                 setOnClickListener {
                     store.fontSizeSp = sz
                     updateFontUI()
-                    gridView.refreshStyle()
+                    gridView.refreshAll()
+                    scheduleSave()
                 }
             }
             fontBtns.add(sz to b)
@@ -183,15 +264,35 @@ class MainActivity : Activity() {
                 setOnClickListener { gridView.applyBoxColorToActive(col) }
             }, LinearLayout.LayoutParams(boxSz, boxSz).apply { rightMargin = dp(8f) })
         }
+
         r1.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+
+        r1.addView(Button(this@MainActivity).apply {
+            text = "Undo"
+            textSize = 11f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.BLACK)
+            background = shape(Color.WHITE, Color.parseColor("#444444"), 3)
+            setPadding(dp(8f), 0, dp(8f), 0)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(34f); minimumHeight = dp(34f)
+            setOnClickListener {
+                if (store.undo()) {
+                    gridView.refreshAll(true)
+                    scheduleSave()
+                } else {
+                    Toast.makeText(this@MainActivity, "Nothing to undo", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34f)).apply { rightMargin = dp(6f) })
+
         r1.addView(Button(this@MainActivity).apply {
             text = "+ Row"
             textSize = 12f
             setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
             setTextColor(Color.WHITE)
             background = shape(Color.parseColor("#15803D"), Color.parseColor("#14532D"), 3)
-            setPadding(dp(12f), 0, dp(12f), 0)
-            minHeight = dp(34f); minimumHeight = dp(34f)
+            setPadding(dp(10f), 0, dp(10f), 0)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(34f); minimumHeight = dp(34f)
             setOnClickListener { gridView.addRowAndScroll() }
         }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(34f)))
         addView(r1)
@@ -225,17 +326,40 @@ class MainActivity : Activity() {
                 }
             }
             inkDots.add(dot)
-            r2.addView(dot, LinearLayout.LayoutParams(dp(22f), dp(22f)).apply { rightMargin = dp(7f) })
+            r2.addView(dot, LinearLayout.LayoutParams(dp(22f), dp(22f)).apply { rightMargin = dp(6f) })
         }
         updateInkUI()
 
         r2.addView(View(this@MainActivity), LinearLayout.LayoutParams(0, 1, 1f))
+
         backupTv = TextView(this@MainActivity).apply {
             textSize = 10f
             typeface = Typeface.MONOSPACE
             setTextColor(Color.DKGRAY)
         }
-        r2.addView(backupTv)
+        r2.addView(backupTv, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply { rightMargin = dp(6f) })
+
+        r2.addView(Button(this@MainActivity).apply {
+            text = "Restore"
+            textSize = 10f
+            setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+            setTextColor(Color.parseColor("#1E3A8A"))
+            background = shape(Color.parseColor("#DBEAFE"), Color.parseColor("#1D4ED8"), 2)
+            minWidth = 0; minimumWidth = 0; minHeight = dp(28f); minimumHeight = dp(28f)
+            setPadding(dp(6f), 0, dp(6f), 0)
+            setOnClickListener {
+                if (store.restoreFromBackup()) {
+                    updateFontUI()
+                    updateBoldUI()
+                    updateInkUI()
+                    gridView.refreshAll(true)
+                    Toast.makeText(this@MainActivity, "Backup restored", Toast.LENGTH_SHORT).show()
+                } else {
+                    Toast.makeText(this@MainActivity, "Backup file nahi mili", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(28f)))
+
         addView(r2)
     }
 

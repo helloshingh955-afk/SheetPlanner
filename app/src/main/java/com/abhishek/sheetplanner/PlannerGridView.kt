@@ -25,7 +25,8 @@ import kotlin.math.max
 class PlannerGridView(
     context: Context,
     private val store: PlannerStore,
-    private val onStateChanged: () -> Unit
+    private val onStateChanged: () -> Unit,
+    private val onCellLongPress: (col: Int, row: Int) -> Unit
 ) : FrameLayout(context) {
 
     private var scrollXPos = 0f
@@ -33,6 +34,7 @@ class PlannerGridView(
     private var activeCol = 0
     private var activeRow = 0
     private var hasActiveCell = false
+    private var editorUndoCaptured = false
     private var lastScaleEndTime = 0L
 
     private val rowHeights = HashMap<Int, Float>()
@@ -41,6 +43,10 @@ class PlannerGridView(
     private val borderPaint = Paint().apply {
         style = Paint.Style.STROKE
         color = Color.parseColor("#333333")
+    }
+    private val activeBorderPaint = Paint().apply {
+        style = Paint.Style.STROKE
+        color = Color.parseColor("#1D4ED8")
     }
     private val matchPaint = Paint().apply {
         style = Paint.Style.STROKE
@@ -76,9 +82,12 @@ class PlannerGridView(
             override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
             override fun afterTextChanged(s: Editable?) {
                 if (suppressEditorCallback || !hasActiveCell) return
+                if (!editorUndoCaptured) {
+                    store.pushUndo()
+                    editorUndoCaptured = true
+                }
                 val key = store.keyFor(activeCol, activeRow)
-                val txt = s?.toString() ?: ""
-                store.cellText[key] = txt
+                store.cellText[key] = s?.toString() ?: ""
                 recomputeRowHeight(activeRow)
                 positionEditor()
                 invalidate()
@@ -86,6 +95,7 @@ class PlannerGridView(
             }
         })
         addView(editor, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT))
+        recomputeAllRowHeights()
     }
 
     private fun dp(v: Float): Float =
@@ -127,6 +137,11 @@ class PlannerGridView(
         rowHeights[row] = maxH
     }
 
+    private fun recomputeAllRowHeights() {
+        rowHeights.clear()
+        for (r in 0 until store.rowCount) recomputeRowHeight(r)
+    }
+
     private fun rowTop(row: Int): Float {
         var y = 0f
         for (r in 0 until row) y += getRowHeight(r)
@@ -161,8 +176,7 @@ class PlannerGridView(
         val contentYRatio = (scrollYPos + fy) / prevTotalH
 
         store.zoomScale = nextZoom
-        rowHeights.clear()
-        for (r in 0 until store.rowCount) recomputeRowHeight(r)
+        recomputeAllRowHeights()
 
         val newColW = colWidth()
         val newTotalH = totalRowsHeight().coerceAtLeast(1f)
@@ -191,8 +205,32 @@ class PlannerGridView(
         invalidate()
     }
 
+    fun scrollToFirstSearchMatch() {
+        val q = store.searchQuery
+        if (q.isEmpty()) {
+            invalidate()
+            return
+        }
+        for (r in 0 until store.rowCount) {
+            for (c in -1 until store.dateKeys.size) {
+                val txt = store.cellText[store.keyFor(c, r)] ?: ""
+                if (txt.isNotEmpty() && NativeEngine.containsIgnoreCaseSafe(txt, q)) {
+                    if (c >= 0) scrollXPos = max(0f, c * colWidth() - colWidth() * 0.3f)
+                    scrollYPos = max(0f, rowTop(r) - dp(40f))
+                    clampScroll()
+                    hideEditor()
+                    invalidate()
+                    return
+                }
+            }
+        }
+        invalidate()
+    }
+
     fun addRowAndScroll() {
+        store.pushUndo()
         store.rowCount++
+        recomputeRowHeight(store.rowCount - 1)
         val maxY = max(0f, totalRowsHeight() - (height - headerHeight()))
         scrollYPos = maxY
         openCell(if (hasActiveCell) activeCol else store.todayIndex, store.rowCount - 1)
@@ -203,6 +241,7 @@ class PlannerGridView(
     fun applyBoxColorToActive(color: Int) {
         store.activeBoxColor = color
         if (hasActiveCell) {
+            store.pushUndo()
             store.cellBg[store.keyFor(activeCol, activeRow)] = color
             invalidate()
             onStateChanged()
@@ -212,6 +251,7 @@ class PlannerGridView(
     fun setStickyBold(bold: Boolean) {
         store.activeBold = bold
         if (hasActiveCell) {
+            store.pushUndo()
             val k = store.keyFor(activeCol, activeRow)
             store.cellBold[k] = bold
             editor.setTypeface(Typeface.MONOSPACE, if (bold) Typeface.BOLD else Typeface.NORMAL)
@@ -225,6 +265,7 @@ class PlannerGridView(
     fun setStickyInk(color: Int) {
         store.activeInk = color
         if (hasActiveCell) {
+            store.pushUndo()
             val k = store.keyFor(activeCol, activeRow)
             store.cellInk[k] = color
             editor.setTextColor(color)
@@ -233,12 +274,22 @@ class PlannerGridView(
         }
     }
 
-    fun refreshStyle() {
-        rowHeights.clear()
-        for (r in 0 until store.rowCount) recomputeRowHeight(r)
+    fun refreshAll(hideKeyboard: Boolean = false) {
+        if (hideKeyboard) hideEditor()
+        if (activeRow >= store.rowCount) {
+            activeRow = (store.rowCount - 1).coerceAtLeast(0)
+            hasActiveCell = false
+        }
+        recomputeAllRowHeights()
         clampScroll()
         if (hasActiveCell && editor.visibility == View.VISIBLE) {
+            val key = store.keyFor(activeCol, activeRow)
+            suppressEditorCallback = true
+            editor.setText(store.cellText[key] ?: "")
+            suppressEditorCallback = false
             editor.setTextSize(TypedValue.COMPLEX_UNIT_PX, dp(store.fontSizeSp * store.zoomScale))
+            editor.setTextColor(store.cellInk[key] ?: Color.parseColor("#111111"))
+            editor.setTypeface(Typeface.MONOSPACE, if (store.cellBold[key] == true) Typeface.BOLD else Typeface.NORMAL)
             positionEditor()
         }
         invalidate()
@@ -246,14 +297,33 @@ class PlannerGridView(
 
     fun hideEditor() {
         editor.visibility = View.GONE
+        editorUndoCaptured = false
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(windowToken, 0)
+    }
+
+    private fun cellAtPoint(x: Float, y: Float): Pair<Int, Int>? {
+        val tW = timeColWidth()
+        val hH = headerHeight()
+        if (y < hH) return null
+        val col = if (x < tW) -1 else ((x - tW + scrollXPos) / colWidth()).toInt()
+        var acc = hH - scrollYPos
+        var row = 0
+        while (row < store.rowCount - 1) {
+            val rh = getRowHeight(row)
+            if (y < acc + rh) break
+            acc += rh
+            row++
+        }
+        return NativeEngine.clampIndexSafe(col, -1, store.dateKeys.size - 1) to
+            NativeEngine.clampIndexSafe(row, 0, store.rowCount - 1)
     }
 
     private fun openCell(col: Int, row: Int) {
         activeCol = NativeEngine.clampIndexSafe(col, -1, store.dateKeys.size - 1)
         activeRow = NativeEngine.clampIndexSafe(row, 0, store.rowCount - 1)
         hasActiveCell = true
+        editorUndoCaptured = false
 
         val key = store.keyFor(activeCol, activeRow)
         val existing = store.cellText[key] ?: ""
@@ -277,10 +347,11 @@ class PlannerGridView(
 
         recomputeRowHeight(activeRow)
         positionEditor()
-        editor.visibility = View.VISIBLE
-        editor.requestFocus()
-        val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-        imm?.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+        if (editor.visibility == View.VISIBLE) {
+            editor.requestFocus()
+            val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+            imm?.showSoftInput(editor, InputMethodManager.SHOW_IMPLICIT)
+        }
         invalidate()
     }
 
@@ -293,6 +364,14 @@ class PlannerGridView(
         val left = if (activeCol < 0) 0f else (tW + activeCol * cW - scrollXPos)
         val w = if (activeCol < 0) tW else cW
 
+        // Hide overlay if cell scrolls behind sticky header or Time column
+        val clippedOut = rTop < hH - 2f || rTop > height || (activeCol >= 0 && left < tW - 2f) || left > width
+        if (clippedOut) {
+            editor.visibility = View.GONE
+            return
+        }
+
+        editor.visibility = View.VISIBLE
         val lp = editor.layoutParams as LayoutParams
         lp.width = w.toInt().coerceAtLeast(40)
         lp.height = rH.toInt().coerceAtLeast(44)
@@ -314,21 +393,20 @@ class PlannerGridView(
 
     private val gestureDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
         override fun onSingleTapUp(e: MotionEvent): Boolean {
-            val tW = timeColWidth()
-            val hH = headerHeight()
-            if (e.y < hH) return true
-
-            val col = if (e.x < tW) -1 else ((e.x - tW + scrollXPos) / colWidth()).toInt()
-            var acc = hH - scrollYPos
-            var row = 0
-            while (row < store.rowCount - 1) {
-                val rh = getRowHeight(row)
-                if (e.y < acc + rh) break
-                acc += rh
-                row++
-            }
-            openCell(col, row)
+            val hit = cellAtPoint(e.x, e.y) ?: return true
+            openCell(hit.first, hit.second)
             return true
+        }
+
+        override fun onLongPress(e: MotionEvent) {
+            if (scaleDetector.isInProgress) return
+            val hit = cellAtPoint(e.x, e.y) ?: return
+            activeCol = hit.first
+            activeRow = hit.second
+            hasActiveCell = true
+            hideEditor()
+            invalidate()
+            onCellLongPress(hit.first, hit.second)
         }
 
         override fun onScroll(e1: MotionEvent?, e2: MotionEvent, dx: Float, dy: Float): Boolean {
@@ -338,7 +416,7 @@ class PlannerGridView(
             scrollXPos += dx
             scrollYPos += dy
             clampScroll()
-            if (editor.visibility == View.VISIBLE) positionEditor()
+            if (hasActiveCell && editor.visibility == View.VISIBLE) positionEditor()
             invalidate()
             return true
         }
@@ -358,6 +436,7 @@ class PlannerGridView(
         val hH = headerHeight()
         val cW = colWidth()
         borderPaint.strokeWidth = max(2f, dp(1.2f))
+        activeBorderPaint.strokeWidth = max(4f, dp(2.2f))
         matchPaint.strokeWidth = max(4f, dp(2.5f))
 
         val bodyBottom = height.toFloat()
@@ -373,7 +452,7 @@ class PlannerGridView(
         val drawStartY = hH - (scrollYPos - yAcc)
         headerPaint.textSize = dp(11.5f)
 
-        // 1. Draw Date Body Cells (strictly clipped to right of Time column)
+        // 1. Date Body Cells
         canvas.save()
         canvas.clipRect(tW, hH, width.toFloat(), bodyBottom)
         var curY = drawStartY
@@ -384,13 +463,14 @@ class PlannerGridView(
                 val left = tW + c * cW - scrollXPos
                 val right = left + cW
                 val key = store.keyFor(c, r)
-                val isActive = hasActiveCell && activeCol == c && activeRow == r && editor.visibility == View.VISIBLE
+                val isSelected = hasActiveCell && activeCol == c && activeRow == r
+                val isEditing = isSelected && editor.visibility == View.VISIBLE
                 bgPaint.color = store.cellBg[key] ?: Color.WHITE
                 canvas.drawRect(left, curY, right, curY + rh, bgPaint)
-                canvas.drawRect(left, curY, right, curY + rh, borderPaint)
+                canvas.drawRect(left, curY, right, curY + rh, if (isSelected) activeBorderPaint else borderPaint)
 
                 val txt = store.cellText[key] ?: ""
-                if (!isActive && txt.isNotEmpty()) {
+                if (!isEditing && txt.isNotEmpty()) {
                     drawWrappedText(canvas, txt, left, curY, cW, rh, false,
                         store.cellInk[key] ?: Color.parseColor("#111111"), store.cellBold[key] == true)
                 }
@@ -402,7 +482,7 @@ class PlannerGridView(
         }
         canvas.restore()
 
-        // 2. Draw Sticky Time Column ON TOP (strictly clipped to left column)
+        // 2. Sticky Time Column ON TOP
         canvas.save()
         canvas.clipRect(0f, hH, tW, bodyBottom)
         curY = drawStartY
@@ -410,11 +490,12 @@ class PlannerGridView(
             val rh = getRowHeight(r)
             if (curY > bodyBottom) break
             val tKey = store.keyFor(-1, r)
-            val isActive = hasActiveCell && activeCol == -1 && activeRow == r && editor.visibility == View.VISIBLE
+            val isSelected = hasActiveCell && activeCol == -1 && activeRow == r
+            val isEditing = isSelected && editor.visibility == View.VISIBLE
             bgPaint.color = store.cellBg[tKey] ?: Color.parseColor("#F3D8FF")
             canvas.drawRect(0f, curY, tW, curY + rh, bgPaint)
-            canvas.drawRect(0f, curY, tW, curY + rh, borderPaint)
-            if (!isActive) {
+            canvas.drawRect(0f, curY, tW, curY + rh, if (isSelected) activeBorderPaint else borderPaint)
+            if (!isEditing) {
                 val tTxt = store.cellText[tKey] ?: "Time..."
                 val ink = if (store.cellText[tKey].isNullOrEmpty()) Color.parseColor("#666666")
                           else (store.cellInk[tKey] ?: Color.parseColor("#111111"))
@@ -424,7 +505,7 @@ class PlannerGridView(
         }
         canvas.restore()
 
-        // 3. Draw Sticky Date Headers (clipped to right of Time column)
+        // 3. Sticky Date Headers
         canvas.save()
         canvas.clipRect(tW, 0f, width.toFloat(), hH)
         for (c in firstCol..lastCol) {
@@ -439,7 +520,7 @@ class PlannerGridView(
         }
         canvas.restore()
 
-        // 4. Draw Sticky Top-Left Time Header
+        // 4. Sticky Top-Left Time Header
         bgPaint.color = Color.parseColor("#E9B9FF")
         canvas.drawRect(0f, 0f, tW, hH, bgPaint)
         canvas.drawRect(0f, 0f, tW, hH, borderPaint)
