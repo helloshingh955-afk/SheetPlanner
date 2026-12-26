@@ -4,13 +4,28 @@ apply plugin: 'kotlin-android'
 android {
     namespace 'com.abhishek.sheetplanner'
     compileSdk 34
+    ndkVersion "26.1.10909125"
+
     defaultConfig {
         applicationId "com.abhishek.sheetplanner"
         minSdk 23
         targetSdk 34
-        versionCode 1
-        versionName "1.0"
+        versionCode 3
+        versionName "3.0-native"
+        externalNativeBuild {
+            cmake {
+                cppFlags "-O3 -std=c++17"
+            }
+        }
     }
+
+    externalNativeBuild {
+        cmake {
+            path "src/main/cpp/CMakeLists.txt"
+            version "3.22.1"
+        }
+    }
+
     compileOptions {
         sourceCompatibility JavaVersion.VERSION_17
         targetCompatibility JavaVersion.VERSION_17
